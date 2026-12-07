@@ -34,7 +34,12 @@ description: >-
   destinations, adding a DB-stored success callback (its variables
   encrypted at rest, secrets as os.environ/ refs), and deleting one (only the
   DB-stored success callback — runtime and failure-type rows are refused with
-  the reason). Detects DRIFT between
+  the reason); the audit log (/audit/logs, the proxy's own record of who
+  changed what in keys, teams, users, budgets, customers, models —
+  `audit list` filters by action, table and object id, `audit show <object_id>`
+  drills into one object's history and what the newest change did, state
+  either side when the proxy recorded a diff, credential-named values masked).
+  Detects DRIFT between
   the config.yaml
   in git and the running proxy (including models added through the Admin UI that
   exist only in its database, and fallback rules set through the API), differences between proxies behind one VIP (the
@@ -81,6 +86,8 @@ cli-anything-litellm config test                  # reachability + auth + versio
 | Are guardrails firing too much? | `guardrails usage [--days 7 | --start --end]` (exit 2 if one is `critical`, >15% blocked), `guardrails usage <name>` (daily series), `guardrails logs <name> [--action blocked] [--snippets]` |
 | Add / change / remove a DB guardrail | `guardrails add --name N --guardrail presidio --mode pre_call[,post_call] [--default-on] [--api-base U] [--api-key os.environ/VAR] [--param k=v]`, `guardrails update <name> --no-default-on`, `guardrails delete <name> --yes` |
 | Team guardrail submissions | `guardrails submissions [--status pending_review]`, `guardrails approve <id> --yes`, `guardrails reject <id>` |
+| Who changed what in the proxy's config (a budget moved, a key's limits were touched)? | `audit list [--action create|update|delete] [--table key|team|user|budget|customer|model|...] [--days 7]` — one row per recorded mutation (WHAT, OBJECT id, CHANGED BY); exists only where the proxy has audit logging on (`litellm_settings: audit_logs: true`) |
+| What exactly did a recorded change do? | `audit show <object_id>` — every recorded change touching that object plus the state either side of the newest one (`before`/`after`, only where the proxy recorded a diff; credential-named values masked, `os.environ/` refs kept) |
 | **Does the live proxy match git?** | `drift --config path/to/config.yaml` (exit 2 = drift) |
 | **Would this config change break a recorded decision?** | `lint --config … --policy policy.yaml` (exit 1 = errors) |
 | **Are the nodes behind the VIP identical?** | `fleet diff --node URL1 --node URL2` (exit 2 = differ) |
@@ -140,6 +147,10 @@ pin a row over a config-owned cache — see traps).
 2. Deploy the way the estate deploys (never via this tool).
 3. `drift --config <same file>` against **every** node, then `fleet diff`.
 4. `health latest` (free), or `health` if backends changed and you accept a real request each.
+5. Made a change through the Admin UI or someone else did? `audit list --days 1`
+   names who changed what (`CHANGED BY`, and the object's row id), then
+   `audit show <object_id>` what the change moved — the after-state when the
+   proxy recorded no diff.
 
 ## Traps this tool already handles (don't rediscover them)
 
