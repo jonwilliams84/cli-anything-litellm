@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.18.0] — 2026-12-07
+
+`drift`, `fleet diff` and `lint` tell you that something changed. Nothing
+could tell you *who changed it, when, or from what* — the proxy's own record
+of exactly that sat unread on `GET /audit/logs` (the Admin UI's Audit Logs
+tab; `litellm/proxy/management_endpoints/audit_logs_endpoints.py`). When a
+budget moved, a key's rate limit was touched or a team lost a member through
+the Admin UI or the API, the trail existed but the shell had to fall back to
+poking the database directly, or the Admin UI. Now:
+
+- **`audit list`** — the mutations the proxy recorded, newest first: when,
+  action (`create`/`update`/`delete`), *what* kind of object changed
+  (`LiteLLM_VerificationTokenTable` is read as `key`, and so on for team,
+  user, team member, customer, budget, model, mcp server, callback — unknown
+  tables, e.g. a plugin's own model, keep the row's own name), the object's
+  row id, and the account that changed it. Filters map straight onto the
+  route — `--action`, `--table` (`key`… or the Prisma model name; anything
+  else is refused before the proxy sees a filter that could match nothing),
+  `--object-id`, and `--days` becomes the route's `start_date` — plus
+  `--page`/`--page-size` clamped to the endpoint's bounds. `--json` carries
+  the totals (`total`, pages, page) and the rows.
+- **`audit show <object_id>`** — one object's history: every recorded change
+  that touched its row id, plus the state either side of the newest change.
+  There is no get-one route on the proxy, so this is the same list with the
+  `object_id` filter — the ids are in `audit list`. The `before`/`after`
+  state comes from the JSON-string `object_diff` column, parsed both ways it
+  is written: `{"before": …, "after": …}` where audit logging recorded a
+  diff, or the object whole — then `after` is the state the change moved to
+  and `before` stays empty *with a note*, instead of being invented (the log
+  does not keep it). An `audit show` with nothing to say — audit logging off
+  in the proxy, or retention expired — is an error message explaining that,
+  not an empty table.
+- **Secrets**: the diff and the `request_metadata` column can quote what was
+  stored — a key row carries `secret_key` next to `key_alias`, a callback row
+  its env vars. Values under credential-named keys are masked whole at any
+  depth (an `os.environ/NAME` reference stays — it names a variable, not a
+  secret), any `sk-…` token inside a string is masked in place, and
+  `changed_by_api_key` is never exported at all. Both outputs, human and
+  `--json`, carry no key material (pinned by tests against the fixtures).
+- Implementation notes: the envelope is read tolerantly (`results`, `data`,
+  a bare list; a missing total falls back to the rows returned); rows
+  tolerate both `table` and `table_name` field names and ISO/epoch
+  timestamps; the commands are read-only and follow the house patterns
+  (`--json` via the global flag, `ApiError` surfaced as the status and
+  LiteLLM's own text). New `core/audit.py`, 29 tests (18 unit, 11
+  e2e/workflow), docs in README, TEST.md and SKILL.md.
+
+Why `--days` exists at all: the audit log is written asynchronously (like
+the spend log) and kept only as long as the proxy's retention — a filter the
+route cannot honour would silently return a different picture than the one
+you think you asked for.
+
+
 ## [0.17.1] — 2026-11-27
 
 CI fix (Security Scan); no CLI behaviour change. The 2026-11-25 06:00 UTC run

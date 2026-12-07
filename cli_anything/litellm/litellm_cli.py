@@ -24,6 +24,7 @@ from cli_anything.litellm.core import budgets as budgets_mod
 from cli_anything.litellm.core import callbacks as cb_mod
 from cli_anything.litellm.core import customers as customers_mod
 from cli_anything.litellm.core import drift as drift_mod
+from cli_anything.litellm.core import audit as audit_mod
 from cli_anything.litellm.core import fallbacks as fb_mod
 from cli_anything.litellm.core import guardrails as guard_mod
 from cli_anything.litellm.core import health as health_mod
@@ -3999,6 +4000,155 @@ def fleet_diff(ctx, nodes):
     _emit(ctx, res)
     if not res["identical"]:
         ctx.exit(2)
+
+
+# ── audit log ───────────────────────────────────────────────────────────────
+
+
+AUDIT_COLS = [
+    ("when", "WHEN (UTC)"),
+    ("action", "ACTION"),
+    ("what", "WHAT"),
+    ("object", "OBJECT"),
+    ("changed_by", "CHANGED BY"),
+]
+
+
+@cli.group("audit")
+def audit_grp():
+    """Who changed what: the proxy's own audit log of config mutations.
+
+    Rows exist only where audit logging is on (`litellm_settings: audit_logs:
+    true` in the proxy's config) and are written asynchronously, like the
+    spend log — a change made seconds ago may not be listed yet.
+    """
+
+
+@audit_grp.command("list")
+@click.option(
+    "--action",
+    type=click.Choice(audit_mod.ACTIONS),
+    default=None,
+    help="Only create / update / delete rows.",
+)
+@click.option(
+    "--table",
+    default=None,
+    help=f"Only rows for one kind of object: {audit_mod.TABLE_CHOICES}, or the Prisma model name.",
+)
+@click.option("--object-id", default=None, help="Only rows for one object's row id (see `audit show`).")
+@click.option("--days", default=None, type=int, help="Only rows newer than this, from the proxy's own clock.")
+@click.option(
+    "--page", default=1, type=int, show_default=True, help="Paging — the proxy serves one page at a time."
+)
+@click.option(
+    "--page-size",
+    default=25,
+    type=int,
+    show_default=True,
+    help=f"Rows per page ({audit_mod.PAGE_SIZE_MAX} max).",
+)
+@click.pass_context
+def audit_list(ctx, action, table, object_id, days, page, page_size):
+    """Mutations the proxy recorded, newest first — the trail behind `drift`.
+
+    The `drift` command answers *config vs live*; this answers *who moved it*:
+    one row per mutation, naming the kind of object changed (`WHAT`), its row
+    id (`OBJECT`) and the account that changed it (`CHANGED BY`). Rows only
+    exist where the proxy has audit logging on, and only state its own
+    retention kept.
+    """
+    c = _conn(ctx)
+    try:
+        tname = audit_mod.table_param(table) if table else None
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    res = _call(
+        audit_mod.fetch,
+        c,
+        page=page,
+        page_size=page_size,
+        action=action,
+        table=tname,
+        object_id=object_id,
+        days=days,
+    )
+    rows, meta = audit_mod.envelope(res)
+    normalized = [audit_mod.normalize(r) for r in rows]
+    filters = {
+        k: v for k, v in {"action": action, "table": table, "object_id": object_id, "days": days}.items() if v
+    }
+    data = {"filters": filters, "page": page, **meta, "rows": normalized}
+    _emit(
+        ctx,
+        data,
+        lambda d: (
+            click.echo(
+                f"{d['total']} change(s)"
+                + (f", {', '.join(f'{k} {v}' for k, v in d['filters'].items())}" if d["filters"] else "")
+            ),
+            _table(d["rows"], AUDIT_COLS),
+        ),
+    )
+
+
+@audit_grp.command("show")
+@click.argument("object_id")
+@click.option("--days", default=None, type=int, help="Only rows newer than this.")
+@click.pass_context
+def audit_show(ctx, object_id, days):
+    """One object's history: every recorded change that touched its row id,
+    plus the state either side of the newest one.
+
+    There is no get-one route on the proxy, so this is the same list with an
+    `--object-id` filter; the OBJECT ids are in `audit list`. The state
+    either side of a change (`before` / `after`) is only in the log where the
+    proxy's audit logging is configured to record a diff (`object_diff: true`)
+    — where it recorded the object whole, `after` is it and `before` stays
+    empty instead of being invented. Values under credential-named keys are
+    masked; an `os.environ/NAME` reference stays (it names a variable, not a
+    secret), and any `sk-…` token seen in a string is masked in place.
+    """
+    c = _conn(ctx)
+    res = _call(audit_mod.fetch, c, object_id=object_id, days=days)
+    rows, meta = audit_mod.envelope(res)
+    if not rows:
+        raise click.ClickException(
+            f"no audit rows for object {object_id} — rows exist only where audit logging "
+            "is on (`litellm_settings: audit_logs: true`) and what retention kept (see `audit list`)"
+        )
+    newest = max(rows, key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""))
+    detail = audit_mod.detail(newest)
+    data = {
+        "object_id": object_id,
+        "total": meta["total"],
+        "changes": [audit_mod.normalize(r) for r in rows],
+        "latest": detail,
+    }
+    _emit(
+        ctx,
+        data,
+        lambda d: (
+            click.echo(f"{d['total']} change(s) touching object {d['object_id']}"),
+            _table(d["changes"], [*AUDIT_COLS, ("id", "ROW")]),
+            click.echo(),
+            click.echo(
+                f"  latest change — {detail['action']} by {detail['changed_by'] or '?'} at {detail['when']}:"
+            ),
+            *(click.echo(f"    {note}") for note in detail["diff"]["notes"]),
+            _diff_block("before", detail["diff"]["before"]),
+            _diff_block("after", detail["diff"]["after"]),
+        ),
+    )
+
+
+def _diff_block(label: str, value: Any) -> None:
+    if value in (None, ""):
+        return
+    click.echo(f"    {label}:")
+    body = json.dumps(value, indent=2, default=str) if not isinstance(value, str) else value
+    for line in body.splitlines() or [body]:
+        click.echo(f"      {line}")
 
 
 def main() -> None:

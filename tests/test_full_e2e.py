@@ -1758,3 +1758,138 @@ def test_workflow_logs_list_row_then_get_the_trace():
     assert d2["request_id"] == "req-1" and d2["request"]["headers"]["Authorization"] == "****"
     assert SVC_TOKEN not in r.output and "sk-live" not in r.output
     assert [p for p in seen if p.startswith("/spend/log/")] == ["/spend/log/req-1"]
+
+
+# ── audit log ─────────────────────────────────────────────────────────────
+
+
+def audit_res(**kw):
+    """One audit-log envelope, as the endpoint serves it."""
+    row = {
+        "id": "log-1",
+        "created_at": "2026-12-07T10:00:00",
+        "updated_at": "2026-12-07T10:00:05",
+        "action": "UPDATE",
+        "table": "LiteLLM_VerificationTokenTable",
+        "object_id": "tok-1",
+        "changed_by": "admin@corp.io",
+        "request_metadata": json.dumps({"user_id": "u1"}),
+        "object_diff": json.dumps(
+            {
+                "before": {"key_alias": "svc", "max_budget": 5, "secret_key": "sk-abcdefghij1234"},
+                "after": {"key_alias": "svc", "max_budget": 11, "secret_key": None},
+            }
+        ),
+    }
+    row.update(kw)
+    return {"results": [row], "total": 1, "current_page": 1, "total_pages": 1, "page_size": 25}
+
+
+def get_audit(rows=None, **kw):
+    import json as _json
+
+    seen = {}
+
+    def get(conn, path, **call_kw):
+        seen["path"], seen["params"] = path, call_kw.get("params", {})
+        return rows if rows is not None else _json.loads(_json.dumps(audit_res(**kw)))
+
+    seen["get"] = get
+    return seen
+
+
+def test_audit_list_hits_the_paged_route_and_prints_rows():
+    seen = get_audit()
+    r = run(["audit", "list"], get=seen["get"])
+    assert seen["path"] == "/audit/logs" and seen["params"]["page"] == 1 and seen["params"]["page_size"] == 25
+    assert "1 change(s)" in r.output and "update" in r.output and "admin@corp.io" in r.output
+    assert "key" in r.output
+
+
+def test_audit_list_json_carries_meta_and_never_the_key_material():
+    r = run(["--json", "audit", "list"], get=get_audit()["get"])
+    d = json.loads(r.output)
+    assert d["total"] == 1 and d["page"] == 1 and d["pages"] == 1
+    assert d["rows"][0]["object"] == "tok-1" and d["rows"][0]["has_diff"] is True
+    assert "sk-abcdefghij" not in r.output and "sk-master" not in r.output
+
+
+def test_audit_list_filters_map_to_the_endpoint_params():
+    seen = get_audit()
+    r = run(["audit", "list", "--action", "update", "--table", "key", "--days", "30"], get=seen["get"])
+    assert r.exit_code == 0
+    p = dict(seen["params"])
+    assert p["action"] == "update" and p["table_name"] == "LiteLLM_VerificationTokenTable"
+    import re
+
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.pop("start_date"))
+    assert p == {"page": 1, "page_size": 25, "action": "update", "table_name": "LiteLLM_VerificationTokenTable"}
+
+
+def test_audit_list_unknown_table_refused_before_the_proxy():
+    get = mock.Mock()
+    r = run(["audit", "list", "--table", "widgets"], get=get)
+    assert r.exit_code != 0 and "unknown table" in r.output
+    get.assert_not_called()
+
+
+def test_audit_list_pages_through_the_endpoint():
+    seen = get_audit()
+    run(["audit", "list", "--page", "3", "--page-size", "50"], get=seen["get"])
+    assert seen["params"]["page"] == 3 and seen["params"]["page_size"] == 50
+
+
+def test_audit_show_prints_the_diff_of_the_newest_change_secret_masked():
+    r = run(["audit", "show", "tok-1"], get=get_audit()["get"])
+    out = r.output
+    assert "1 change(s) touching object tok-1" in out
+    assert "latest change — update by admin@corp.io" in out
+    assert '"max_budget": 11' in out
+    assert "sk-abcdefghij" not in out and "****" in out  # stored key material masked in place
+
+
+def test_audit_show_json_reports_latest_diff_and_the_object_history():
+    r = run(["--json", "audit", "show", "tok-1"], get=get_audit()["get"])
+    d = json.loads(r.output)
+    assert d["latest"]["diff"]["before"]["max_budget"] == 5
+    assert d["latest"]["diff"]["after"]["max_budget"] == 11
+    assert d["latest"]["diff"]["after"]["secret_key"] is None  # dropped in the update itself
+    assert d["changes"][0]["object"] == "tok-1"
+    assert "sk-abcdefghij" not in r.output
+
+
+def test_audit_show_server_filters_by_object_id():
+    seen = get_audit()
+    run(["--json", "audit", "show", "tok-9"], get=seen["get"])
+    assert seen["params"]["object_id"] == "tok-9"
+
+
+def test_audit_nothing_logged_says_so_instead_of_a_stack():
+    r = run(["audit", "show", "ghost"], get=lambda c, p, **k: {"results": [], "total": 0})
+    assert r.exit_code != 0 and "no audit rows for object ghost" in r.output
+    assert "audit logging" in r.output  # why: the feature has to be on in the proxy
+
+
+def test_audit_proxy_error_is_named_not_traced():
+    from cli_anything.litellm.core.backend import ApiError
+
+    r = run(["audit", "list"], get=mock.Mock(side_effect=ApiError(401, "invalid api key", "http://p/audit/logs")))
+    assert r.exit_code != 0 and "401" in r.output and "invalid api key" in r.output
+
+
+def test_workflow_drill_from_list_to_object_history():
+    """The workflow the commands are shaped for: audit list finds a change,
+    audit show tells what the change did."""
+    list_call = dict(get_audit())
+    get = mock.Mock(side_effect=list_call["get"])
+    r = run(["--json", "audit", "list"], get=get)
+    object_id = json.loads(r.output)["rows"][0]["object"]
+
+    def only_show(conn, path, **kw):
+        assert path == "/audit/logs" and kw["params"].get("object_id") == object_id
+        return list_call["get"](conn, path, **kw)
+
+    r2 = run(["--json", "audit", "show", object_id], get=only_show)
+    d = json.loads(r2.output)
+    assert d["latest"]["diff"]["after"]["max_budget"] == 11
+    assert "sk-abcdefghij" not in r2.output

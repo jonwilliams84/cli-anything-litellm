@@ -13,6 +13,7 @@ Administer, tune and audit a [LiteLLM](https://github.com/BerriAI/litellm) proxy
 - **Tag management:** tags are the chargeback dimension (`keys generate --tags`, `spend --by tag`), and the proxy puts them in a *table* too (`GET /tag/list`, `POST /tag/update`, `POST /tag/delete`): a tag object carrying a description, the keys riding it, the models it is allowed on and a `budget_id` — a budget the proxy applies to every request *carrying the tag*, across all keys that share it. `tags update` is an upsert (there is no `/tag/create` — a name not in the table gets its row created) and merges over the row's current fields like `keys update`; `tags delete` strips the tag from the keys and teams riding it and deletes the row.
 - **Audit:**
   - `drift` compares the config.yaml in git with the running proxy, including models that exist only in its database and fallback rules set through the API.
+  - `audit list` / `audit show` read the proxy's own audit log (`GET /audit/logs`, what the Admin UI's Audit Logs tab reads): one row per recorded mutation — what kind of object changed, its row id and the account that changed it — filterable by action, table and object id, and `audit show <object_id>` drills into one object's history with the state either side of the newest change (`before`/`after`, where the proxy recorded a diff). Key material and credential-named values are masked; `os.environ/` refs stay. Rows exist only where the proxy has audit logging on (`litellm_settings: audit_logs: true`) and as long as its retention kept them.
   - `fleet diff` compares proxies behind one VIP.
   - `lint` checks a config against built-in hygiene rules and a site policy file.
 
@@ -39,6 +40,8 @@ cli-anything-litellm budgets info eng-2026   # the budget and every key/team on 
 cli-anything-litellm budgets update eng-2026 --max-budget 200   # re-prices every attached key
 cli-anything-litellm logs list --key svc --limit 50   # the requests behind `spend` totals
 cli-anything-litellm logs get req-abc123   # one request's whole trace: payloads, status (secrets masked)
+cli-anything-litellm audit list --table key --days 30    # who changed keys, newest first
+cli-anything-litellm audit show tok-1     # one object's history + what the newest change did
 cli-anything-litellm logs summary --team eng   # traffic + latency p50/p95 over the window
 cli-anything-litellm usage report --by day --days 90    # the wide picture, aggregated by the proxy's DB
 cli-anything-litellm usage report --by api_key --start 2026-01-01 --end 2026-01-31  # a monthly spend report

@@ -1213,3 +1213,166 @@ def test_redact_does_not_treat_bare_key_names_as_secret():
     assert got["key_alias"] == "svc" and got["model_group"] == "qwen"
     assert got["session_token_id"] == lg.PAYLOAD_MASK  # a credential-named value, at any depth
     assert got["nested"]["token_count"] == 5  # a count named token is not a secret: still passes
+
+
+# ── audit log ─────────────────────────────────────────────────────────────
+
+from cli_anything.litellm.core import audit as a
+from cli_anything.litellm.core import logs as lg
+
+
+def audit_row(**kw):
+    row = {
+        "id": "log-1",
+        "created_at": "2026-12-07T10:00:00",
+        "updated_at": "2026-12-07T10:00:05",
+        "action": "UPDATE",
+        "table": "LiteLLM_VerificationTokenTable",
+        "object_id": "tok-1",
+        "changed_by": "admin@corp.io",
+        "changed_by_api_key": "sk-mastermastermaster",
+        "request_metadata": json.dumps({"user_id": "u1", "secret_value": "veryreal"}),
+        "object_diff": json.dumps(
+            {
+                "before": {"key_alias": "svc", "max_budget": 5, "secret_key": "sk-abcdefghij1234"},
+                "after": {"key_alias": "svc", "max_budget": 11, "secret_key": None},
+            }
+        ),
+    }
+    row.update(kw)
+    return row
+
+
+def test_fetch_builds_path_and_params():
+    seen = {}
+
+    def fake_get(conn, path, **kw):
+        seen["path"], seen["params"] = path, kw["params"]
+        return {"results": []}
+
+    out = a.fetch({}, page=2, page_size=30, get=fake_get)
+    assert out == {"results": []}
+    assert seen["path"] == "/audit/logs" and seen["params"] == {"page": 2, "page_size": 30}
+
+
+def test_fetch_filters_only_what_was_asked():
+    seen = {}
+    a.fetch({}, action="update", table="LiteLLM_TeamTable", object_id="t-1", days=30, get=lambda c, p, **k: seen.update(params=k["params"]) or {})
+    params = seen["params"]
+    import re
+
+    # the window is the proxy's clock back 30 days — any date is right, a missing one is not
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", params.pop("start_date"))
+    assert params == {
+        "page": 1,
+        "page_size": 25,
+        "action": "update",
+        "table_name": "LiteLLM_TeamTable",
+        "object_id": "t-1",
+    }
+
+
+def test_fetch_caps_page_size_at_the_endpoint_bound():
+    seen = {}
+    a.fetch({}, page_size=999, get=lambda c, p, **k: seen.update(params=k["params"]) or {})
+    assert seen["params"]["page_size"] == a.PAGE_SIZE_MAX
+
+
+def test_fetch_no_window_when_days_absent():
+    seen = {}
+    a.fetch({}, get=lambda c, p, **k: seen.update(params=k["params"]) or {})
+    assert "start_date" not in seen["params"]
+
+
+def test_envelope_reads_the_results_list_and_meta():
+    rows, meta = a.envelope({"results": [audit_row()], "total": 9, "current_page": 2, "total_pages": 5, "page_size": 25})
+    assert len(rows) == 1 and meta == {"total": 9, "page": 2, "pages": 5, "page_size": 25}
+
+
+def test_envelope_tolerates_bare_list_and_data_key():
+    assert a.envelope([audit_row()]) == ([audit_row()], {})
+    rows, meta = a.envelope({"data": [audit_row()]})
+    assert len(rows) == 1 and meta["total"] == 1 and meta["page"] is None
+
+
+def test_envelope_non_list_results_and_non_dict_body():
+    empty_meta = {"total": 0, "page": None, "pages": None, "page_size": None}
+    assert a.envelope({"results": "junk"}) == ([], empty_meta)
+    assert a.envelope(None) == ([], {})  # a bare (meta-less) body is tolerated the same as a list
+
+
+def test_normalize_maps_the_table_and_lowers_the_action():
+    r = a.normalize(audit_row())
+    assert r["when"] == "2026-12-07T10:00:05+00:00" and r["action"] == "update"
+    assert r["table"] == "LiteLLM_VerificationTokenTable" and r["what"] == "key"
+    assert r["object"] == "tok-1" and r["changed_by"] == "admin@corp.io" and r["has_diff"] is True
+
+
+def test_normalize_table_name_alias_and_epoch_times():
+    r = a.normalize(
+        audit_row(
+            table=None,
+            table_name="LiteLLM_TeamTable",
+            action="Create",
+            updated_at=None,
+            created_at=1765101600,
+            object_diff="",
+        )
+    )
+    assert r["what"] == "team" and r["action"] == "create" and r["has_diff"] is False
+    assert r["when"] == "2025-12-07T10:00:00+00:00"  # 1765101600 epoch seconds
+
+
+def test_normalize_unknown_table_keeps_its_own_name():
+    r = a.normalize(audit_row(table="LiteLLM_SomethingElseTable"))
+    assert r["what"] == "LiteLLM_SomethingElseTable"
+
+
+def test_table_param_maps_friendly_names_and_keeps_prisma_names():
+    assert a.table_param("key") == "LiteLLM_VerificationTokenTable"
+    assert a.table_param("LiteLLM_VerificationTokenTable") == "LiteLLM_VerificationTokenTable"
+    with pytest.raises(ValueError, match="unknown table 'widgets'"):
+        a.table_param("widgets")
+
+
+def test_diff_of_reads_before_after_and_redacts_secrets():
+    d = a.diff_of(audit_row())
+    assert d["before"]["max_budget"] == 5 and d["after"]["max_budget"] == 11
+    assert d["before"]["secret_key"] == lg.PAYLOAD_MASK  # stored key material never prints
+    assert d["notes"] == []
+
+
+def test_diff_of_object_whole_shape_is_after_with_a_note():
+    row = audit_row(object_diff=json.dumps({"key_alias": "svc", "max_budget": 5}))
+    d = a.diff_of(row)
+    assert d["before"] is None and d["after"] == {"key_alias": "svc", "max_budget": 5}
+    assert d["notes"] and "before-value" in d["notes"][0]
+
+
+def test_diff_of_json_string_columns_parse():
+    row = audit_row(object_diff='{"before": {"a": 1}, "after": {"a": 2}}')
+    assert a.diff_of(row)["after"] == {"a": 2}
+
+
+def test_diff_of_unparsable_diff_stays_as_scrubbed_text():
+    d = a.diff_of(audit_row(object_diff="truncated { sk-abcdefghij123456"))
+    assert d["after"].startswith("truncated {") and "sk-abcdefghij" not in d["after"]
+
+
+def test_diff_of_absent_diff_is_none_not_a_guess():
+    assert a.diff_of(audit_row(object_diff=None))["after"] is None
+
+
+def test_detail_carries_diff_and_redacted_metadata():
+    d = a.detail(audit_row())
+    assert d["diff"]["before"]["key_alias"] == "svc"
+    assert d["request_metadata"]["user_id"] == "u1"
+    assert d["request_metadata"]["secret_value"] == lg.PAYLOAD_MASK
+    dumped = json.dumps(d)
+    assert "sk-mastermaster" not in dumped and d.get("changed_by_api_key") is None  # never exported
+    assert d["has_diff"] is True
+
+
+def test_detail_metadata_unparsable_stays_scrubbed_text():
+    d = a.detail(audit_row(request_metadata="{" + " sk-abcdefghij123456"))
+    assert d["request_metadata"].startswith("{") and "sk-abcdefghij" not in d["request_metadata"]

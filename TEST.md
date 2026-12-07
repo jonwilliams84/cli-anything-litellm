@@ -559,8 +559,47 @@ a plain-text field and an `os.environ/` reference.
   its full trace under the same request id — the hash still hidden, the
   payloads' auth header masked.
 
+## Audit log coverage (`audit list` / `audit show`, v0.18.0: `core/audit.py`)
+
+The proxy records one row per admin-route mutation into `LiteLLM_AuditLogTable`
+and serves them on `GET /audit/logs` (page/page_size/start_date/end_date, filters
+`action` / `table_name` / `object_id`) — the Admin UI's Audit Logs tab. There is
+no get-one route, so `audit show` is the same list with the `object_id` filter.
+
+- `fetch` builds the paged GET: page and page_size clamped to the endpoint's
+  bounds (`page ge=1`, `page_size ge=1, le=100`), filters sent only when asked,
+  and `--days` becomes a server-side `start_date` (a YYYY-MM-DD the datetime
+  route accepts). The friendly names (`key`, `team`, `budget`, `model`, …) map
+  back to their Prisma models for `table_name`; anything else is refused
+  before the proxy sees a filter that could match nothing.
+- The envelope is read tolerantly ({"results": …}, {"data": …}, bare list); a
+  missing count falls back to the rows returned, and a meta-less dict stays
+  usable.
+- Rows: `action` lowercased, the Prisma `table` named the way admins name it
+  (`LiteLLM_VerificationTokenTable` → `key`) with `table_name` read as the
+  same field (some proxies repeat it), timestamps parsed like the spend log's
+  (naive UTC datetimes or ISO strings or epoch seconds) and printed ISO, and
+  unknown tables keep their own name (a plugin's model rows still list).
+- `diff_of` parses the JSON-*string* `object_diff` column both ways it is
+  written: `{"before": …, "after": …}` for a diff-recorded change, or the
+  object whole (then `before` stays empty — with a note — rather than being
+  invented, and `after` is the state the change moved to, including for a
+  create). Unparsable diffs stay as text, scrubbed.
+- Secrets: the diff and the `request_metadata` column can quote what was
+  stored — `redact` masks values under credential-named keys at any depth (an
+  `os.environ/NAME` ref stays), any `sk-…` token inside a string is masked in
+  place, and `changed_by_api_key` is never exported at all. Both outputs
+  (`--json` and human) carry no key material — asserted against the fixtures.
+- The commands: `audit list` filters and pages like the endpoint; `audit show`
+  turns an empty result into "no audit rows for object …" with the reason
+  (audit logging has to be on in the proxy, and retention kept the row)
+  instead of an empty table; proxy errors (401 and the rest) come out as the
+  status and LiteLLM's own text.
+- Workflow: a row from `audit list --json` names its object; `audit show` on
+  that object carries the state either side of the newest change.
+
 ## Results
 
-`pytest tests --cov=cli_anything --cov-fail-under=70 -q`: 506 passed, 94.91% coverage (v0.17.0; the per-request-trace units and commands in `tests/test_core.py` and `tests/test_full_e2e.py` — 9 unit tests, 7 e2e/workflow tests, `core/logs.py` 95%). v0.16.0: 489 passed, 94.89% (the usage-analytics units and commands — 13 unit tests, 8 e2e/workflow tests, `core/usage.py` 98%). v0.15.0: the callback units and commands in `tests/test_core.py` and `tests/test_full_e2e.py` — 11 unit tests, 8 e2e/workflow tests, `core/callbacks.py` 99%). `ruff check cli_anything/` and `ruff format --check cli_anything/` (the CI scope) are clean, and so are `tests/test_cache.py` and `tests/cache_fixtures.py`, along with the MCP, guardrail and resilience test files. A repo-wide `ruff check .` (ruff 0.17.2) still reports the 61 findings in `tests/test_core.py` / `tests/test_full_e2e.py` that predate this release (62 before v0.17.0), and `ruff format --check .` the same 5 files as main.
+`pytest tests --cov=cli_anything --cov-fail-under=70 -q`: 542 passed, 95.03% coverage (v0.18.0; the audit-log units and commands in `tests/test_core.py` and `tests/test_full_e2e.py` — 18 unit tests, 11 e2e/workflow tests, `core/audit.py` 100%). v0.17.0: 506 passed, 94.91% (the per-request-trace units and commands — 9 unit tests, 7 e2e/workflow tests, `core/logs.py` 95%). v0.16.0: 489 passed, 94.89% (the usage-analytics units and commands — 13 unit tests, 8 e2e/workflow tests, `core/usage.py` 98%). v0.15.0: the callback units and commands in `tests/test_core.py` and `tests/test_full_e2e.py` — 11 unit tests, 8 e2e/workflow tests, `core/callbacks.py` 99%). `ruff check cli_anything/` and `ruff format --check cli_anything/` (the CI scope) are clean, and so are `tests/test_cache.py` and `tests/cache_fixtures.py`, along with the MCP, guardrail and resilience test files. A repo-wide `ruff check .` (ruff 0.17.2) still reports the findings in `tests/test_core.py` / `tests/test_full_e2e.py` that predate this release, and `ruff format --check .` the same 5 files as main.
 
 (v0.13.0: 428 passed, 94% coverage — the cache units, commands and workflows in `tests/test_cache.py`, `core/cache.py` 100%. v0.12.0: 374 passed, 94% coverage. v0.11.0: 310 passed, 92%. v0.10.0: 262 passed, 90.3%. v0.9.0: 190 passed, 87.9% coverage.)
