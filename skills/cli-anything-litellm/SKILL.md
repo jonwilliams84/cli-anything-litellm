@@ -2,7 +2,8 @@
 name: cli-anything-litellm
 description: >-
   Administer, tune and audit a LiteLLM proxy from the shell: model groups and
-  replicas, live router settings, routing resilience (fallback chains: list,
+  replicas (added as DB rows and edited in place with `models update`),
+  live router settings, routing resilience (fallback chains: list,
   set, delete, and test a chain by failing a group on purpose; pause/unpause
   one DB deployment; recorded health — the proxy's own checks, latest and
   history, without calling any backend), guardrails, virtual keys (create, limit,
@@ -100,6 +101,7 @@ cli-anything-litellm config test                  # reachability + auth + versio
 | Customers: create / change | `customers create --user-id U [--alias A] [--max-budget N] [--budget-id B] [--rpm N] [--tpm N]`, `customers update <user_id|alias> [--max-budget N] [--budget-id B]` |
 | Customers: stop / restore / remove | `customers block <user_id|alias> --yes`, `customers unblock <user_id|alias>`, `customers delete <user_id|alias> --yes` (stops spend attribution for the end user; deletes no key) |
 | Add a model **as a DB row** (what the Admin UI does) | `models add --name G --model hosted_vllm/qwen --api-base http://n1:8000/v1 --api-key os.environ/K [--mode chat] [--max-input-tokens N]` |
+| Fix one DB deployment in place (no delete+add: id and row survive) | `models update <deployment-id> --api-base B [--model M] [--api-key os.environ/K] [--mode chat] [--max-input-tokens N]` — POST /model/update merges the request over the stored row, so ONLY what you pass changes; a group name is refused (name the id); config.yaml replicas are refused |
 | Remove a DB deployment (by id) or a whole group (by name) | `models delete <model|id>` (`drift` first — config-backed replicas come back on redeploy) |
 | Teams: list / inspect | `teams list`, `teams info <team_id>` |
 | Teams: create / change | `teams create --alias A --team-id T [--models m1,m2] [--max-budget 50] [--member U|--member E]`, `teams update <team_id|alias> --models m1,m2 [--max-budget N]` |
@@ -165,7 +167,12 @@ pin a row over a config-owned cache — see traps).
   `db_model: true`. Manage them from the shell: `models add` (POST /model/new —
   pass `--api-key os.environ/NAME` so the secret stays out of the proxy's DB) and
   `models delete` (POST /model/delete — a `model_info.id` removes one replica, a
-  model group name removes every replica of it).
+  model group name removes every replica of it), and `models update` (POST
+  /model/update — fix a deployment without delete+add, which would mint a new
+  id, drop the block state and lose the row's history: pass only what changes,
+  the endpoint merges the request over the stored row, so the masked values
+  /model/info never returns — `api_key` among them — are not clobbered and
+  nothing else is touched).
 - **401 behind a VIP.** If only some requests 401, the nodes have different
   master keys. `fleet diff` names the node that rejects the key.
 - **Version / cache / callbacks** moved to the authenticated

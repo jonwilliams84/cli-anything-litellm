@@ -21,10 +21,21 @@ def test_new_deployment_minimal_body():
 
 
 def test_new_deployment_with_params():
-    out = m.new_deployment("qwen", "hosted_vllm/qwen", api_base="http://n1:8000/v1", api_key="os.environ/K", mode="chat", max_input_tokens=131072)
+    out = m.new_deployment(
+        "qwen",
+        "hosted_vllm/qwen",
+        api_base="http://n1:8000/v1",
+        api_key="os.environ/K",
+        mode="chat",
+        max_input_tokens=131072,
+    )
     assert out == {
         "model_name": "qwen",
-        "litellm_params": {"model": "hosted_vllm/qwen", "api_base": "http://n1:8000/v1", "api_key": "os.environ/K"},
+        "litellm_params": {
+            "model": "hosted_vllm/qwen",
+            "api_base": "http://n1:8000/v1",
+            "api_key": "os.environ/K",
+        },
         "model_info": {"mode": "chat", "max_input_tokens": 131072},
     }
 
@@ -56,6 +67,59 @@ def test_resolve_target_prefers_id_and_reports_non_db():
 def test_resolve_target_unknown_is_none():
     assert m.resolve_model_target([dep(1)], "nope") is None
     assert m.resolve_model_target([], "") is None
+
+
+# ── update_request (models update) ────────────────────────────────────────
+
+
+def test_update_request_carries_only_the_edits():
+    body, changed = m.update_request(dep(2, db=True), model="hosted_vllm/qwen2", api_base="http://n9:9000/v1")
+    assert body == {
+        "model_id": "node-2",
+        "litellm_params": {"model": "hosted_vllm/qwen2", "api_base": "http://n9:9000/v1"},
+    }
+    assert sorted(changed) == ["api_base", "model"]
+
+
+def test_update_request_info_edits_landed_in_model_info():
+    body, _ = m.update_request(dep(2, db=True), mode="embedding", max_input_tokens=262144)
+    assert body == {
+        "model_id": "node-2",
+        "model_info": {"mode": "embedding", "max_input_tokens": 262144},
+    }
+
+
+def test_update_request_one_group_per_edit_location():
+    body, _ = m.update_request(dep(2, db=True), model="hosted_vllm/qwen2", mode="embedding")
+    assert body["litellm_params"] == {"model": "hosted_vllm/qwen2"}
+    assert body["model_info"] == {"mode": "embedding"}
+
+
+def test_update_request_never_re_sends_the_rest_of_the_row():
+    """The merge-over-stored-row semantics: api_key and extra_body stay as they
+    are server-side, and the masked values /model/info never returns are not
+    clobbered — the body carries the edits only."""
+    d = dep(2, db=True)
+    body, _ = m.update_request(d, api_base="http://n9:9000/v1")
+    assert body["litellm_params"] == {"api_base": "http://n9:9000/v1"}
+    assert "extra_body" not in body["litellm_params"]
+
+
+def test_update_request_no_change_returns_none():
+    body, changed = m.update_request(dep(2, db=True), api_base="http://n2:8000/v1")
+    assert body is None and changed == []
+
+
+def test_update_request_no_flags_at_all_returns_none():
+    body, changed = m.update_request(dep(2, db=True))
+    assert body is None and changed == []
+
+
+@pytest.mark.parametrize("flag", ["model", "api_base", "api_key"])
+def test_update_request_rejects_empty_values_before_the_proxy(flag):
+    kw = {flag: "" if flag == "model" else ""}  # every flag rejects the empty string
+    with pytest.raises(ValueError, match="empty"):
+        m.update_request(dep(2, db=True), **kw)
 
 
 # ── users ─────────────────────────────────────────────────────────────────
@@ -145,7 +209,12 @@ def test_target_resolved_by_unique_email():
 
 
 def test_target_ambiguous_email_is_refused_not_guessed():
-    assert u.resolve_user_target([user(1), user(2, email="same@corp.io"), user(3, email="same@corp.io")], "same@corp.io") is None
+    assert (
+        u.resolve_user_target(
+            [user(1), user(2, email="same@corp.io"), user(3, email="same@corp.io")], "same@corp.io"
+        )
+        is None
+    )
 
 
 def test_target_unknown_or_empty_is_none():
@@ -238,7 +307,10 @@ def test_update_team_requires_a_target_and_something_to_change():
 
 def test_member_entry_by_name_and_email():
     assert t.member_entry("svc-bot") == {"user_id": "svc-bot"}
-    assert t.member_entry("svc@corp.io", "admin") == {"user_email": "svc@corp.io", "team_member_role": "admin"}
+    assert t.member_entry("svc@corp.io", "admin") == {
+        "user_email": "svc@corp.io",
+        "team_member_role": "admin",
+    }
     with pytest.raises(ValueError, match="user name or email"):
         t.member_entry("")
 
@@ -316,8 +388,14 @@ def test_new_budget_minimal_body_needs_something_to_cap():
 
 def test_new_budget_full_body_including_per_model_caps():
     out = b.new_budget(
-        "bud-1", max_budget=100, soft_budget=90, rpm=60, tpm=20000, parallel=5,
-        duration="30d", model_max_budget='{"gpt-4o": 0.01, "qwen": 0.05}',
+        "bud-1",
+        max_budget=100,
+        soft_budget=90,
+        rpm=60,
+        tpm=20000,
+        parallel=5,
+        duration="30d",
+        model_max_budget='{"gpt-4o": 0.01, "qwen": 0.05}',
     )
     assert out["budget_id"] == "bud-1"
     assert out["soft_budget"] == 90 and out["max_parallel_requests"] == 5
@@ -534,7 +612,12 @@ def test_naive_start_time_is_utc_whatever_the_local_zone(monkeypatch):
 
 
 def test_filter_logs_by_each_field():
-    rows = [log(1, model_group="qwen", model="qwen-1"), log(2, user="other", model_group="other", model="other-1", api_key="c" * 64), log(3, model_group="embed", model="embed-1", api_key="d" * 64), log(4, team_id="ops", model_group="qwen", model="qwen-2", api_key="e" * 64)]
+    rows = [
+        log(1, model_group="qwen", model="qwen-1"),
+        log(2, user="other", model_group="other", model="other-1", api_key="c" * 64),
+        log(3, model_group="embed", model="embed-1", api_key="d" * 64),
+        log(4, team_id="ops", model_group="qwen", model="qwen-2", api_key="e" * 64),
+    ]
     assert [r["request_id"] for r in lg.filter_logs(rows, key="b" * 64)] == ["req-1"]
     assert [r["request_id"] for r in lg.filter_logs(rows, user="other")] == ["req-2"]
     assert [r["request_id"] for r in lg.filter_logs(rows, team="ops")] == ["req-4"]
@@ -586,11 +669,23 @@ def test_summary_totals_percentiles_and_per_model_breakdown():
     rows = [
         log(1, spend=0.5, model_group="qwen", model="qwen-1", prompt_tokens=10, completion_tokens=20),
         log(2, spend=0.5, model_group="qwen", model="qwen-1", prompt_tokens=30, completion_tokens=40),
-        log(3, spend=0.2, model_group="embed", model="embed-1", startTime="2026-10-11T02:00:00", endTime="2026-10-11T02:00:10"),
+        log(
+            3,
+            spend=0.2,
+            model_group="embed",
+            model="embed-1",
+            startTime="2026-10-11T02:00:00",
+            endTime="2026-10-11T02:00:10",
+        ),
         log(4, spend=0.0, cache_hit=True, endTime=None, model_group="qwen", model="qwen-1"),
     ]
     s = lg.summary(rows)
-    assert s["requests"] == 4 and s["spend"] == 1.2 and s["prompt_tokens"] == 240 and s["completion_tokens"] == 160
+    assert (
+        s["requests"] == 4
+        and s["spend"] == 1.2
+        and s["prompt_tokens"] == 240
+        and s["completion_tokens"] == 160
+    )
     assert s["cache_hits"] == 1
     assert s["latency_ms"]["p50"] == 2000.0 and s["latency_ms"]["max"] == 10000.0
     assert [m["model"] for m in s["models"]] == ["qwen", "embed"]
@@ -688,7 +783,10 @@ def test_window_defaults_to_the_spend_window():
 
 
 def test_window_explicit_range_is_used_as_given():
-    assert usg.window(start="2026-01-01", end="2026-01-31") == {"start_date": "2026-01-01", "end_date": "2026-01-31"}
+    assert usg.window(start="2026-01-01", end="2026-01-31") == {
+        "start_date": "2026-01-01",
+        "end_date": "2026-01-31",
+    }
 
 
 def test_window_rejects_one_sided_and_inverted_ranges():
@@ -755,7 +853,13 @@ def test_normalize_team_rows_and_the_unattributed_fallback():
 def test_normalize_day_sums_entity_rows_into_one_row_per_day():
     report = {
         "data": [
-            {"date": "2026-10-01", "team_id": "team-eng", "spend": 1.0, "prompt_tokens": 10, "completion_tokens": 4},
+            {
+                "date": "2026-10-01",
+                "team_id": "team-eng",
+                "spend": 1.0,
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+            },
             {"date": "2026-10-01", "team_id": "team-q", "spend": 0.5},
             {"date": "2026-10-02", "team_id": "team-eng", "spend": 2.0, "completion_tokens": 7},
         ]
@@ -771,7 +875,13 @@ def test_totals_roll_up_the_window():
         {"date": "2026-10-01", "spend": 1.0, "prompt_tokens": 10, "completion_tokens": 4},
         {"date": "2026-10-02", "spend": "0.5"},
     ]
-    assert usg.totals(rows) == {"rows": 2, "days": 2, "spend": 1.5, "prompt_tokens": 10, "completion_tokens": 4}
+    assert usg.totals(rows) == {
+        "rows": 2,
+        "days": 2,
+        "spend": 1.5,
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+    }
     assert usg.totals([]) == {"rows": 0, "days": 0, "spend": 0.0, "prompt_tokens": 0, "completion_tokens": 0}
 
 
@@ -860,10 +970,17 @@ def test_normalize_activity_exception_dict_and_scalar():
 
 def test_normalize_activity_latency_flattens_metrics_onto_the_day_row():
     rows = usg.normalize_activity(
-        [{"date": "2026-11-02", "value": {"latency_ms_p50": 1.0, "latency_ms_p95": "2.0", "latency_ms_p99": 3}}],
+        [
+            {
+                "date": "2026-11-02",
+                "value": {"latency_ms_p50": 1.0, "latency_ms_p95": "2.0", "latency_ms_p99": 3},
+            }
+        ],
         "latency",
     )
-    assert rows == [{"date": "2026-11-02", "latency_ms_p50": 1.0, "latency_ms_p95": 2.0, "latency_ms_p99": 3.0}]
+    assert rows == [
+        {"date": "2026-11-02", "latency_ms_p50": 1.0, "latency_ms_p95": 2.0, "latency_ms_p99": 3.0}
+    ]
 
 
 def test_normalize_activity_scalar_latency_and_newest_day_first():
@@ -897,7 +1014,12 @@ def test_prediction_carries_both_spellings_and_nothing_else():
 def test_prediction_keeps_bare_window_dates_so_human_heads_have_something():
     pred = usg.prediction({"start_date": "2026-11-11T00:00", "end_date": "2026-11-18T00:00"})
     assert pred == {"start_date": "2026-11-11", "end_date": "2026-11-18"}
-    assert usg.prediction("junk") == {"spend": None, "predicted_spend": None, "predicted_start_date": None, "predicted_end_date": None}
+    assert usg.prediction("junk") == {
+        "spend": None,
+        "predicted_spend": None,
+        "predicted_start_date": None,
+        "predicted_end_date": None,
+    }
 
 
 # ── tag management (/tag/*) ───────────────────────────────────────────────
@@ -917,7 +1039,10 @@ def tag_row(tag="feat-checkout", description="feature work", models=None, keys=N
 
 def test_tag_as_rows_tolerates_every_envelope_and_string_items():
     rows = [{"tag": "feat", "description": "d", "keys": ["svc"]}, "config-declared-tag"]
-    assert tg.as_rows(rows) == [{"tag": "feat", "description": "d", "keys": ["svc"]}, {"tag": "config-declared-tag"}]
+    assert tg.as_rows(rows) == [
+        {"tag": "feat", "description": "d", "keys": ["svc"]},
+        {"tag": "config-declared-tag"},
+    ]
     assert tg.as_rows({"tags": rows}) == tg.as_rows(rows)
     assert tg.as_rows({"data": rows}) == tg.as_rows(rows)
     assert tg.as_rows({"unrelated": 1}) == []
@@ -989,7 +1114,15 @@ from callback_fixtures import (
 
 def cfg_rows():
     return [
-        {"name": "langfuse", "type": "success", "variables": {"LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk", "LANGFUSE_HOST": "https://cloud.langfuse.com"}},
+        {
+            "name": "langfuse",
+            "type": "success",
+            "variables": {
+                "LANGFUSE_PUBLIC_KEY": "pk",
+                "LANGFUSE_SECRET_KEY": "sk",
+                "LANGFUSE_HOST": "https://cloud.langfuse.com",
+            },
+        },
         {"name": "lago", "type": "success_and_failure", "variables": {"LAGO_API_KEY": "lk"}},
         {"name": "otel", "type": "success", "variables": {}, "read_only": True},
     ]
@@ -1014,7 +1147,10 @@ def test_callback_alias_folds_to_the_canonical_name():
     assert cb.canonical_name("s3_v2") == "s3" and cb.canonical_name("aws_sqs") == "sqs"
     assert cb.canonical_name("langfuse") == "langfuse"
     # a proxy storing the alias and one storing the canonical name are the same callback
-    rows = [{"name": "opentelemetry", "type": "success", "variables": {}}, {"name": "lago", "type": "success", "variables": {}}]
+    rows = [
+        {"name": "opentelemetry", "type": "success", "variables": {}},
+        {"name": "lago", "type": "success", "variables": {}},
+    ]
     assert cb.resolve(rows, "otel")["row"] is rows[0]
 
 
@@ -1028,10 +1164,23 @@ def test_callback_as_rows_tolerates_envelopes_and_drops_junk():
 
 
 def test_callback_normalize_defaults_type_and_redacts_variables():
-    got = cb.normalize({"name": "langfuse", "variables": {"LANGFUSE_SECRET_KEY": "sk-lf", "LANGFUSE_HOST": "https://x"}})
-    assert got == {"name": "langfuse", "type": "success", "read_only": False, "variables": {"LANGFUSE_SECRET_KEY": "****", "LANGFUSE_HOST": "https://x"}}
+    got = cb.normalize(
+        {"name": "langfuse", "variables": {"LANGFUSE_SECRET_KEY": "sk-lf", "LANGFUSE_HOST": "https://x"}}
+    )
+    assert got == {
+        "name": "langfuse",
+        "type": "success",
+        "read_only": False,
+        "variables": {"LANGFUSE_SECRET_KEY": "****", "LANGFUSE_HOST": "https://x"},
+    }
     # a masked-once value (the proxy's or ours) passes through, None stays None
-    got = cb.normalize({"name": "lago", "type": "success_and_failure", "variables": {"LAGO_API_KEY": "REDACTED", "SMTP_HOST": None}})
+    got = cb.normalize(
+        {
+            "name": "lago",
+            "type": "success_and_failure",
+            "variables": {"LAGO_API_KEY": "REDACTED", "SMTP_HOST": None},
+        }
+    )
     assert got["variables"] == {"LAGO_API_KEY": "REDACTED", "SMTP_HOST": None}
     assert cb.redact_variables("junk") == {}
 
@@ -1044,8 +1193,14 @@ def test_callback_resolve_is_exact_case_insensitive_and_none():
 
 def test_callback_parse_envs_resolves_os_environ_and_refuses_literals():
     with mock.patch.dict(os.environ, {"LF_SECRET": "sekret", "SITE": "us5.datadoghq.com"}):
-        envs = cb.parse_envs(["LANGFUSE_SECRET_KEY=os.environ/LF_SECRET", "DD_SITE=os.environ/SITE", "LANGFUSE_HOST=https://x"])
-    assert envs == {"LANGFUSE_SECRET_KEY": "sekret", "DD_SITE": "us5.datadoghq.com", "LANGFUSE_HOST": "https://x"}
+        envs = cb.parse_envs(
+            ["LANGFUSE_SECRET_KEY=os.environ/LF_SECRET", "DD_SITE=os.environ/SITE", "LANGFUSE_HOST=https://x"]
+        )
+    assert envs == {
+        "LANGFUSE_SECRET_KEY": "sekret",
+        "DD_SITE": "us5.datadoghq.com",
+        "LANGFUSE_HOST": "https://x",
+    }
     with pytest.raises(ValueError, match="os.environ/NAME"):
         cb.parse_envs(["LANGFUSE_SECRET_KEY=sk-literal"])
     with mock.patch.dict(os.environ, {}, clear=True):
@@ -1073,10 +1228,14 @@ def test_callback_add_body_sends_only_the_new_name_and_refuses_duplicates():
 
 def test_callback_masked_body_hides_env_and_plain_names_only():
     with mock.patch.dict(os.environ, {"DD_API_KEY": "dk"}):
-        body = cb.add_body("datadog", cfg_rows(), cb.parse_envs(["DD_API_KEY=os.environ/DD_API_KEY", "DD_SITE=us5"]))
+        body = cb.add_body(
+            "datadog", cfg_rows(), cb.parse_envs(["DD_API_KEY=os.environ/DD_API_KEY", "DD_SITE=us5"])
+        )
     shown = cb.masked_body(body, {"DD_API_KEY": "dk"})
     assert shown["environment_variables"] == {"DD_API_KEY": "****", "DD_SITE": "us5"}
-    assert cb.masked_body({"litellm_settings": {"success_callback": ["x"]}}, None) == {"litellm_settings": {"success_callback": ["x"]}}
+    assert cb.masked_body({"litellm_settings": {"success_callback": ["x"]}}, None) == {
+        "litellm_settings": {"success_callback": ["x"]}
+    }
 
 
 def test_callback_delete_body_lowercases_and_refuses_unreachables():
@@ -1106,12 +1265,16 @@ def test_callback_every_fixture_secret_is_masked_in_normalized_rows():
     import callback_fixtures as fx
 
     for masked in (False, True):
-        rows = [cb.normalize(r) for r in cb.as_rows(fx.callbacks_config_response(masked=masked).get("callbacks"))]
+        rows = [
+            cb.normalize(r) for r in cb.as_rows(fx.callbacks_config_response(masked=masked).get("callbacks"))
+        ]
         flat = json.dumps(rows)
         for secret in (LANGFUSE_SECRET, LAGO_KEY, SLACK_WEBHOOK, "sk-lf", "lago-api-key"):
             assert secret not in flat
         # a public key is masked the same way under both roles (mask-more, never leak)
-        assert any(r["variables"].get("LANGFUSE_PUBLIC_KEY") == "****" for r in rows if r["name"] == "langfuse")
+        assert any(
+            r["variables"].get("LANGFUSE_PUBLIC_KEY") == "****" for r in rows if r["name"] == "langfuse"
+        )
         assert LANGFUSE_PUBLIC not in flat
 
 
@@ -1183,7 +1346,9 @@ def test_detail_parses_json_string_payloads_and_masks_secret_headers():
 def test_detail_masks_a_token_inside_plain_text_and_keeps_environ_refs():
     row = trace_row(
         request=json.dumps({"prompt": "use key sk-abcdefghij123456 to sign", "ref": "os.environ/QWEN_KEY"}),
-        response=json.dumps(["a"], ),
+        response=json.dumps(
+            ["a"],
+        ),
     )
     d = lg.detail(row, {})
     assert lg.PAYLOAD_MASK in d["request"]["prompt"]
@@ -1208,7 +1373,12 @@ def test_detail_absent_payload_columns_are_none():
 
 
 def test_redact_does_not_treat_bare_key_names_as_secret():
-    tree = {"model_group": "qwen", "key_alias": "svc", "session_token_id": "opaque", "nested": {"token_count": 5}}
+    tree = {
+        "model_group": "qwen",
+        "key_alias": "svc",
+        "session_token_id": "opaque",
+        "nested": {"token_count": 5},
+    }
     got = lg.redact(tree)
     assert got["key_alias"] == "svc" and got["model_group"] == "qwen"
     assert got["session_token_id"] == lg.PAYLOAD_MASK  # a credential-named value, at any depth
@@ -1257,7 +1427,14 @@ def test_fetch_builds_path_and_params():
 
 def test_fetch_filters_only_what_was_asked():
     seen = {}
-    a.fetch({}, action="update", table="LiteLLM_TeamTable", object_id="t-1", days=30, get=lambda c, p, **k: seen.update(params=k["params"]) or {})
+    a.fetch(
+        {},
+        action="update",
+        table="LiteLLM_TeamTable",
+        object_id="t-1",
+        days=30,
+        get=lambda c, p, **k: seen.update(params=k["params"]) or {},
+    )
     params = seen["params"]
     import re
 
@@ -1285,7 +1462,9 @@ def test_fetch_no_window_when_days_absent():
 
 
 def test_envelope_reads_the_results_list_and_meta():
-    rows, meta = a.envelope({"results": [audit_row()], "total": 9, "current_page": 2, "total_pages": 5, "page_size": 25})
+    rows, meta = a.envelope(
+        {"results": [audit_row()], "total": 9, "current_page": 2, "total_pages": 5, "page_size": 25}
+    )
     assert len(rows) == 1 and meta == {"total": 9, "page": 2, "pages": 5, "page_size": 25}
 
 

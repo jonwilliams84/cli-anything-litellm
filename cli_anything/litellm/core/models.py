@@ -97,11 +97,12 @@ def serving_replicas(deps: list[dict[str, Any]], model_name: str | None, excludi
 
 
 def resolve_deployment(deps: list[dict[str, Any]], ref: str, verb: str = "block") -> dict[str, Any]:
-    """The ONE DB deployment ``models block|unblock`` may act on. Raises ``ValueError``.
+    """The ONE DB deployment ``models block|unblock|update`` may act on. Raises ``ValueError``.
 
-    A group name is refused (pausing every replica is an outage, done one id at
-    a time on purpose), and so is a config deployment: ``_set_model_blocked_status``
-    answers 400 "Cannot edit config-based model" for those.
+    A group name is refused (every operation is per-deployment on purpose —
+    pausing all of them at once is an outage, and updating all of them is
+    rarely meant), and so is a config deployment: ``_set_model_blocked_status``
+    and ``/model/update`` answer 400 "Cannot edit config-based model" for those.
     """
     d = next((x for x in deps if ref and dep_id(x) == ref), None)
     if d is None:
@@ -113,7 +114,7 @@ def resolve_deployment(deps: list[dict[str, Any]], ref: str, verb: str = "block"
         raise ValueError(f"no live deployment has id {ref!r} (see `models list --deployments`)")
     if not is_db_model(d):
         raise ValueError(
-            f"deployment {ref} comes from config.yaml: the proxy pauses only DB deployments "
+            f"deployment {ref} comes from config.yaml: the proxy edits only DB deployments "
             "(change the config and redeploy instead)"
         )
     return d
@@ -214,6 +215,58 @@ def new_deployment(
     if not mi:
         out.pop("model_info")
     return out
+
+
+def update_request(
+    dep: dict[str, Any],
+    *,
+    model: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    mode: str | None = None,
+    max_input_tokens: int | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Body for ``POST /model/update`` and the names of the fields it changes.
+
+    ``dep`` is the deployment as ``/model/info`` returns it (only DB deployments
+    are editable). The endpoint merges the request over the stored row — only
+    the params and info keys we *send* change, the rest (api_key, extra_body,
+    timeouts, every derived cost-model field) stay as they are. So the body
+    carries only the edits, and the CLI never re-sends a value the live API
+    masked or dropped.
+
+    Returns ``(None, [])`` when nothing would change — the caller turns that
+    into a "nothing to update" error instead of a no-op round trip.
+
+    Raises ``ValueError`` when a passed value is empty (``--api-base=``).
+    """
+    lp = dep.get("litellm_params") or {}
+    mi = dep.get("model_info") or {}
+    params: dict[str, Any] = {}
+    info: dict[str, Any] = {}
+    changed: list[str] = []
+
+    def bump(flag: str, key: str, current: Any, value: Any, into: dict[str, Any]) -> None:
+        if value == "":
+            raise ValueError(f"{flag}= is empty; pass a real value or leave the flag out")
+        if value is not None and value != current:
+            into[key] = value
+            changed.append(key)
+
+    bump("--model", "model", lp.get("model"), model, params)
+    bump("--api-base", "api_base", lp.get("api_base"), api_base, params)
+    bump("--api-key", "api_key", lp.get("api_key"), api_key, params)
+    bump("--mode", "mode", mi.get("mode"), mode, info)
+    bump("--max-input-tokens", "max_input_tokens", mi.get("max_input_tokens"), max_input_tokens, info)
+
+    if not changed:
+        return None, []
+    body: dict[str, Any] = {"model_id": dep_id(dep)}
+    if params:
+        body["litellm_params"] = params
+    if info:
+        body["model_info"] = info
+    return body, changed
 
 
 def resolve_model_target(deps: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:

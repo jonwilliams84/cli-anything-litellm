@@ -567,6 +567,63 @@ def models_unblock(ctx, model_id):
     _set_blocked(ctx, model_id, False)
 
 
+@models_grp.command("update")
+@click.argument("deployment_id")
+@click.option("--model", default=None, help="New LiteLLM provider string, e.g. hosted_vllm/qwen2.")
+@click.option("--api-base", default=None, help="New backend base URL, e.g. http://n1:9000/v1.")
+@click.option(
+    "--api-key", default=None, help="New backend key; use os.environ/NAME so the proxy resolves it."
+)
+@click.option(
+    "--mode",
+    default=None,
+    type=click.Choice(
+        ["chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank"]
+    ),
+)
+@click.option("--max-input-tokens", "max_input_tokens", type=int, default=None)
+@click.pass_context
+def models_update(ctx, deployment_id, model, api_base, api_key, mode, max_input_tokens):
+    """Change one DB deployment in place (POST /model/update) — what the Admin
+    UI's deployment-edit form does, from the shell.
+
+    DEPLOYMENT_ID is one deployment id (see `models list --deployments`). Fix a
+    wrong backend, point a replica at a new base URL or raise its context limit
+    without `models delete` + `models add`, which would mint a new id, drop the
+    block state and lose the row's history. The endpoint merges the request over
+    the stored row: only the fields you pass change, everything else (`--api-key`
+    among them) stays as it is. Config-owned deployments are refused, same as
+    for block/unblock.
+    """
+    c = _conn(ctx)
+    deps = _call(live_deployments, c)
+    try:
+        d = models_mod.resolve_deployment(deps, deployment_id, "update")
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    try:
+        body, changed = models_mod.update_request(
+            d, model=model, api_base=api_base, api_key=api_key, mode=mode, max_input_tokens=max_input_tokens
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if body is None:
+        raise click.ClickException(
+            "nothing to update: pass something that differs from the current deployment"
+        )
+    if _dry(ctx, "POST", "/model/update", body):
+        return
+    # The response is the merged DB row; our own summary is the useful output.
+    _call(be.post, c, "/model/update", body)
+    _emit(
+        ctx,
+        {"model_id": deployment_id, "model_name": d.get("model_name"), "changed": sorted(changed)},
+        lambda o: click.echo(
+            f"  updated {o['model_id']} ({o['model_name']}): changed {', '.join(o['changed'])}"
+        ),
+    )
+
+
 @cli.group("router")
 def router_grp():
     """Live router settings."""
