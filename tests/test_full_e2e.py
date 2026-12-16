@@ -44,7 +44,18 @@ def test_models_add_dry_run_prints_body_sends_nothing():
 def test_models_add_posts_and_reports_id():
     post = mock.Mock(return_value={"data": {"model_info": {"id": "dep-x"}}})
     r = run(
-        ["models", "add", "--name", "qwen", "--model", "openai/gpt-4o", "--mode", "chat", "--max-input-tokens", "131072"],
+        [
+            "models",
+            "add",
+            "--name",
+            "qwen",
+            "--model",
+            "openai/gpt-4o",
+            "--mode",
+            "chat",
+            "--max-input-tokens",
+            "131072",
+        ],
         post=post,
     )
     body = {
@@ -82,7 +93,11 @@ def test_models_delete_by_id_refuses_without_yes_off_tty():
 
 
 def test_models_delete_by_group_name_counts_replicas():
-    get = lambda c, p, **k: ({"data": [live(dep(1)), live(dep(2)), live(dep(3, name="embed", mode="embedding"))]} if p == "/v1/model/info" else {})
+    get = lambda c, p, **k: (
+        {"data": [live(dep(1)), live(dep(2)), live(dep(3, name="embed", mode="embedding"))]}
+        if p == "/v1/model/info"
+        else {}
+    )
     post = mock.Mock(return_value={"message": "Model deleted"})
     r = run(["models", "delete", "qwen", "--yes"], get=get, post=post)
     assert post.call_args.args[1:] == ("/model/delete", {"model_name": "qwen"})
@@ -93,6 +108,98 @@ def test_models_delete_unknown_ref_is_an_error():
     get = lambda c, p, **k: {"data": [live(dep(1))]} if p == "/v1/model/info" else {}
     r = run(["models", "delete", "ghost", "--yes"], get=get)
     assert r.exit_code != 0 and "no live deployment matches 'ghost'" in r.output
+
+
+# ── models update ─────────────────────────────────────────────────────────
+
+
+def test_models_update_dry_run_sends_only_the_edits():
+    get = lambda c, p, **k: {"data": [live(dep(1)), live(dep(2, db=True))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(
+        [
+            "--dry-run",
+            "models",
+            "update",
+            "node-2",
+            "--api-base",
+            "http://n9:9000/v1",
+            "--max-input-tokens",
+            "262144",
+        ],
+        get=get,
+        post=post,
+    )
+    out = json.loads(r.output)
+    assert out["would"] == "POST /model/update"
+    assert out["body"] == {
+        "model_id": "node-2",
+        "litellm_params": {"api_base": "http://n9:9000/v1"},
+        "model_info": {"max_input_tokens": 262144},
+    }
+    post.assert_not_called()
+
+
+def test_models_update_posts_and_summarizes_the_change():
+    get = lambda c, p, **k: {"data": [live(dep(2, db=True))]} if p == "/v1/model/info" else {}
+    post = mock.Mock(return_value={"message": "Deployment updated"})
+    r = run(["models", "update", "node-2", "--api-base", "http://n9:9000/v1"], get=get, post=post)
+    post.assert_called_once_with(
+        mock.ANY, "/model/update", {"model_id": "node-2", "litellm_params": {"api_base": "http://n9:9000/v1"}}
+    )
+    assert r.exit_code == 0 and "updated node-2 (qwen): changed api_base" in r.output
+
+
+def test_models_update_json_names_the_fields_it_changed():
+    get = lambda c, p, **k: {"data": [live(dep(2, db=True, mode="chat"))]} if p == "/v1/model/info" else {}
+    post = mock.Mock(return_value={"message": "ok"})
+    r = run(
+        ["--json", "models", "update", "node-2", "--model", "hosted_vllm/qwen3", "--mode", "embedding"],
+        get=get,
+        post=post,
+    )
+    out = json.loads(r.output)
+    assert out == {"model_id": "node-2", "model_name": "qwen", "changed": ["mode", "model"]}
+
+
+def test_models_update_refuses_a_group_name_with_the_ids():
+    get = lambda c, p, **k: {"data": [live(dep(1)), live(dep(2, db=True))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(["models", "update", "qwen", "--api-base", "http://n9:9000/v1"], get=get, post=post)
+    assert r.exit_code != 0 and "takes one deployment id" in r.output and "node-1, node-2" in r.output
+    post.assert_not_called()
+
+
+def test_models_update_refuses_config_owned_deployments():
+    get = lambda c, p, **k: {"data": [live(dep(1))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(["models", "update", "node-1", "--api-base", "http://n9:9000/v1"], get=get, post=post)
+    assert r.exit_code != 0 and "config.yaml" in r.output and "edits only DB deployments" in r.output
+    post.assert_not_called()
+
+
+def test_models_update_unknown_id_is_an_error_before_the_proxy():
+    get = lambda c, p, **k: {"data": [live(dep(1))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(["models", "update", "ghost", "--api-base", "http://n9:9000/v1"], get=get, post=post)
+    assert r.exit_code != 0 and "no live deployment has id 'ghost'" in r.output
+    post.assert_not_called()
+
+
+def test_models_update_with_no_effective_change_is_a_clear_error():
+    get = lambda c, p, **k: {"data": [live(dep(2, db=True))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(["models", "update", "node-2", "--api-base", "http://n2:8000/v1"], get=get, post=post)
+    assert r.exit_code != 0 and "nothing to update" in r.output
+    post.assert_not_called()
+
+
+def test_models_update_rejects_empty_value_before_the_proxy():
+    get = lambda c, p, **k: {"data": [live(dep(2, db=True))]} if p == "/v1/model/info" else {}
+    post = mock.Mock()
+    r = run(["models", "update", "node-2", "--api-base", ""], get=get, post=post)
+    assert r.exit_code != 0 and "empty" in r.output
+    post.assert_not_called()
 
 
 # ── workflows (new commands combined with existing ones) ──────────────────
@@ -118,7 +225,20 @@ def test_workflow_drift_gap_closed_by_models_add_then_visible_in_list():
         return {"data": {"model_info": {"id": "node-9"}}}
 
     r = run(
-        ["models", "add", "--name", "embed", "--model", "hosted_vllm/embed", "--api-base", "http://n9:8000/v1", "--mode", "embedding", "--max-input-tokens", "8192"],
+        [
+            "models",
+            "add",
+            "--name",
+            "embed",
+            "--model",
+            "hosted_vllm/embed",
+            "--api-base",
+            "http://n9:8000/v1",
+            "--mode",
+            "embedding",
+            "--max-input-tokens",
+            "8192",
+        ],
         get=get,
         post=post,
     )
@@ -144,6 +264,34 @@ def test_workflow_delete_db_only_deployment_found_by_resolve(capsys):
     post.assert_called_once_with(mock.ANY, "/model/delete", {"id": "node-9"})
 
 
+def test_workflow_backup_replica_repointed_by_update_not_delete_add():
+    """A drift-flagged DB replica points at a dead backend. The repair keeps the
+    deployment's id and settings: `models update` touches only the edit, `models
+    list` shows the new backend for the same id, and nothing was deleted."""
+    deps = {"data": [live(dep(1)), live(dep(2, db=True))]}
+    deleted = []
+
+    def get(c, p, **k):
+        return deps if p == "/v1/model/info" else {}
+
+    def post(c, path, body=None, **k):
+        if path == "/model/delete":
+            deleted.append(body)
+            return {"message": "Model deleted"}
+        assert path == "/model/update"
+        assert body == {"model_id": "node-2", "litellm_params": {"api_base": "http://n2b:8000/v1"}}
+        deps["data"][1]["litellm_params"]["api_base"] = "http://n2b:8000/v1"
+        return {"message": "Deployment updated"}
+
+    r = run(["models", "update", "node-2", "--api-base", "http://n2b:8000/v1"], get=get, post=post)
+    assert "updated node-2 (qwen): changed api_base" in r.output
+
+    r = run(["--json", "models", "list", "--deployments"], get=get)
+    row = next(x for x in json.loads(r.output) if x["id"] == "node-2")
+    assert row["api_base"] == "http://n2b:8000/v1" and row["source"] == "db"
+    assert deleted == []  # no delete+add happened: id, row and settings intact
+
+
 # ── users ─────────────────────────────────────────────────────────────────
 
 
@@ -167,11 +315,28 @@ def proxy_user(uid, role="internal_user", teams=("eng",), email=None):
 
 def test_users_create_dry_run_prints_body_sends_nothing():
     post = mock.Mock()
-    r = run(["--dry-run", "users", "create", "--user-id", "svc-bot", "--email", "svc@corp.io",
-             "--teams", "eng,sre", "--max-budget", "5"], post=post)
+    r = run(
+        [
+            "--dry-run",
+            "users",
+            "create",
+            "--user-id",
+            "svc-bot",
+            "--email",
+            "svc@corp.io",
+            "--teams",
+            "eng,sre",
+            "--max-budget",
+            "5",
+        ],
+        post=post,
+    )
     assert json.loads(r.output)["body"] == {
-        "user_id": "svc-bot", "user_email": "svc@corp.io", "teams": ["eng", "sre"],
-        "max_budget": 5.0, "auto_create_key": False,
+        "user_id": "svc-bot",
+        "user_email": "svc@corp.io",
+        "teams": ["eng", "sre"],
+        "max_budget": 5.0,
+        "auto_create_key": False,
     }
     assert "POST /user/new" in r.output
     post.assert_not_called()
@@ -220,7 +385,11 @@ def test_users_info_by_email_resolves_then_fetches_by_id():
         if p == "/user/info":
             assert k["params"] == {"user_id": "svc-bot"}
             return {
-                "user_info": {"user_id": "svc-bot", "user_email": "svc@corp.io", "user_role": "internal_user"},
+                "user_info": {
+                    "user_id": "svc-bot",
+                    "user_email": "svc@corp.io",
+                    "user_role": "internal_user",
+                },
                 "keys": [{"token": "abcd", "key_alias": "svc", "expires": "2027-01-01"}],
             }
         return {}
@@ -250,7 +419,10 @@ def test_users_delete_refuses_without_yes_off_tty():
 
 
 def test_users_delete_dry_run_sends_user_id():
-    r = run(["--dry-run", "users", "delete", "svc@corp.io"], get=users_page([proxy_user("svc-bot", email="svc@corp.io")]))
+    r = run(
+        ["--dry-run", "users", "delete", "svc@corp.io"],
+        get=users_page([proxy_user("svc-bot", email="svc@corp.io")]),
+    )
     assert json.loads(r.output)["body"] == {"user_id": "svc-bot"}
 
 
@@ -266,17 +438,26 @@ def test_workflow_onboard_user_issue_key_then_delete_user():
 
     def get(c, p, **k):
         if p == "/user/get_users":
-            users = [
-                proxy_user("svc-bot", email="svc@corp.io"),
-            ] if created["u"] else []
+            users = (
+                [
+                    proxy_user("svc-bot", email="svc@corp.io"),
+                ]
+                if created["u"]
+                else []
+            )
             return {"users": users, "total_pages": 1, "total_count": len(users)}
         if p == "/key/list":
             return {"keys": keys if created["k"] else [], "total_pages": 1}
         if p == "/user/info":
             assert k["params"] == {"user_id": "svc-bot"}
             return {
-                "user_info": {"user_id": "svc-bot", "user_email": "svc@corp.io", "user_role": "internal_user",
-                              "teams": ["eng"], "spend": 0},
+                "user_info": {
+                    "user_id": "svc-bot",
+                    "user_email": "svc@corp.io",
+                    "user_role": "internal_user",
+                    "teams": ["eng"],
+                    "spend": 0,
+                },
                 "keys": list(keys),
             }
         return {}
@@ -288,14 +469,24 @@ def test_workflow_onboard_user_issue_key_then_delete_user():
             return {"user_id": "svc-bot"}
         if path == "/key/generate":
             assert body["user_id"] == "svc-bot" and body["key_alias"]
-            keys.append({"token": "sk-new", "key_alias": body["key_alias"], "user_id": "svc-bot",
-                         "expires": "2027-01-01"})
+            keys.append(
+                {
+                    "token": "sk-new",
+                    "key_alias": body["key_alias"],
+                    "user_id": "svc-bot",
+                    "expires": "2027-01-01",
+                }
+            )
             created["k"] = True
             return {"key": "sk-new"}
         assert path == "/user/delete"
         return {}
 
-    r = run(["users", "create", "--user-id", "svc-bot", "--email", "svc@corp.io", "--teams", "eng"], get=get, post=post)
+    r = run(
+        ["users", "create", "--user-id", "svc-bot", "--email", "svc@corp.io", "--teams", "eng"],
+        get=get,
+        post=post,
+    )
     assert '"created"' in r.output
     r = run(["keys", "generate", "--alias", "svc", "--user", "svc-bot"], get=get, post=post)
     assert "sk-new" in r.output
@@ -326,12 +517,37 @@ def proxy_team(tid, alias=None, members=(), blocked=None):
 
 def test_teams_create_dry_run_prints_body_sends_nothing():
     post = mock.Mock()
-    r = run(["--dry-run", "teams", "create", "--alias", "eng", "--team-id", "team-eng", "--models", "qwen, embed",
-             "--max-budget", "50", "--member", "u1", "--member", "new@corp.io", "--member-role", "admin"], post=post)
+    r = run(
+        [
+            "--dry-run",
+            "teams",
+            "create",
+            "--alias",
+            "eng",
+            "--team-id",
+            "team-eng",
+            "--models",
+            "qwen, embed",
+            "--max-budget",
+            "50",
+            "--member",
+            "u1",
+            "--member",
+            "new@corp.io",
+            "--member-role",
+            "admin",
+        ],
+        post=post,
+    )
     assert json.loads(r.output)["body"] == {
-        "team_alias": "eng", "team_id": "team-eng", "models": ["qwen", "embed"], "max_budget": 50.0,
-        "members_with_roles": [{"user_id": "u1", "team_member_role": "admin"},
-                               {"user_email": "new@corp.io", "team_member_role": "admin"}],
+        "team_alias": "eng",
+        "team_id": "team-eng",
+        "models": ["qwen", "embed"],
+        "max_budget": 50.0,
+        "members_with_roles": [
+            {"user_id": "u1", "team_member_role": "admin"},
+            {"user_email": "new@corp.io", "team_member_role": "admin"},
+        ],
     }
     post.assert_not_called()
 
@@ -354,7 +570,10 @@ def test_teams_update_resolves_alias_to_id_and_replaces_models():
     post = mock.Mock(return_value={})
     get = lambda c, p, **k: [proxy_team("t-1", "eng")] if p == "/team/list" else {}
     r = run(["teams", "update", "eng", "--models", "qwen", "--max-budget", "20"], get=get, post=post)
-    assert post.call_args.args[1:] == ("/team/update", {"team_id": "t-1", "models": ["qwen"], "max_budget": 20.0})
+    assert post.call_args.args[1:] == (
+        "/team/update",
+        {"team_id": "t-1", "models": ["qwen"], "max_budget": 20.0},
+    )
 
 
 def test_teams_update_with_no_flags_is_a_clear_error():
@@ -365,19 +584,27 @@ def test_teams_update_with_no_flags_is_a_clear_error():
 def test_teams_delete_resolves_alias_lists_invalidated_keys_and_needs_yes():
     post = mock.Mock()
     get = lambda c, p, **k: (
-        [proxy_team("t-1", "eng")] if p == "/team/list"
-        else {"keys": [{"token": "sk-t", "key_alias": "eng-bot", "team_id": "t-1"}], "total_pages": 1} if p == "/key/list" else {}
+        [proxy_team("t-1", "eng")]
+        if p == "/team/list"
+        else {"keys": [{"token": "sk-t", "key_alias": "eng-bot", "team_id": "t-1"}], "total_pages": 1}
+        if p == "/key/list"
+        else {}
     )
     r = run(["teams", "delete", "eng"], get=get, post=post)
     assert r.exit_code != 0 and "without --yes" in r.output and post.assert_not_called() is None
     r = run(["--json", "teams", "delete", "eng", "--yes"], get=get, post=post)
     out = json.loads(r.output)
-    assert out["deleted"] == {"team_ids": ["t-1"]} and out["keys_removed"] == [{"alias": "eng-bot", "token": "sk-t"}]
+    assert out["deleted"] == {"team_ids": ["t-1"]} and out["keys_removed"] == [
+        {"alias": "eng-bot", "token": "sk-t"}
+    ]
     assert post.call_args.args[1] == "/team/delete"
 
 
 def test_teams_delete_unknown_ref_is_an_error():
-    r = run(["teams", "delete", "ghost", "--yes"], get=lambda c, p, **k: [proxy_team("t-1")] if p == "/team/list" else {})
+    r = run(
+        ["teams", "delete", "ghost", "--yes"],
+        get=lambda c, p, **k: [proxy_team("t-1")] if p == "/team/list" else {},
+    )
     assert r.exit_code != 0 and "no live team matches 'ghost'" in r.output and "`teams list`" in r.output
 
 
@@ -396,16 +623,24 @@ def test_teams_block_dry_run_sends_team_ids_and_block_needs_yes():
 
 def test_teams_member_add_by_name_resolves_the_user_by_email():
     get = lambda c, p, **k: (
-        [proxy_team("t-1", "eng")] if p == "/team/list"
-        else {"users": [proxy_user("svc-bot", email="svc@corp.io")], "total_pages": 1} if p == "/user/get_users" else {}
+        [proxy_team("t-1", "eng")]
+        if p == "/team/list"
+        else {"users": [proxy_user("svc-bot", email="svc@corp.io")], "total_pages": 1}
+        if p == "/user/get_users"
+        else {}
     )
     post = mock.Mock(return_value={})
     r = run(["teams", "member-add", "eng", "--user", "svc@corp.io"], get=get, post=post)
-    assert post.call_args.args[1:] == ("/team/member_add", {"team_id": "t-1", "member": [{"user_email": "svc@corp.io"}]})
+    assert post.call_args.args[1:] == (
+        "/team/member_add",
+        {"team_id": "t-1", "member": [{"user_email": "svc@corp.io"}]},
+    )
 
 
 def test_teams_member_add_unknown_bare_name_is_an_error():
-    get = lambda c, p, **k: [proxy_team("t-1", "eng")] if p == "/team/list" else {"users": [], "total_pages": 1}
+    get = lambda c, p, **k: (
+        [proxy_team("t-1", "eng")] if p == "/team/list" else {"users": [], "total_pages": 1}
+    )
     post = mock.Mock()
     r = run(["teams", "member-add", "eng", "--user", "nobody"], get=get, post=post)
     assert r.exit_code != 0 and "no user matches 'nobody'" in r.output
@@ -449,7 +684,11 @@ def test_workflow_onboard_team_issue_team_key_then_delete_team():
         assert path == "/team/delete"
         return {}
 
-    r = run(["teams", "create", "--alias", "eng", "--team-id", "team-eng", "--member", "svc-bot"], get=get, post=post)
+    r = run(
+        ["teams", "create", "--alias", "eng", "--team-id", "team-eng", "--member", "svc-bot"],
+        get=get,
+        post=post,
+    )
     assert '"created"' in r.output
     r = run(["keys", "generate", "--alias", "eng-bot", "--team", "team-eng"], get=get, post=post)
     assert "sk-eng" in r.output
@@ -489,7 +728,11 @@ def bud_state(rows):
             return state["rows"]  # old proxies return a bare list
         if p == "/budget/info":
             hit = next(r for r in state["rows"] if r.get("budget_id") == k["params"]["budget_id"])
-            return {"info": hit, "keys": state.get("keys", []), "teams": [{"team_alias": "eng", "team_id": "t-1"}]}
+            return {
+                "info": hit,
+                "keys": state.get("keys", []),
+                "teams": [{"team_alias": "eng", "team_id": "t-1"}],
+            }
         return {}
 
     return state, get
@@ -498,13 +741,26 @@ def bud_state(rows):
 def test_budgets_create_dry_run_prints_body_sends_nothing():
     post = mock.Mock()
     r = run(
-        ["--dry-run", "budgets", "create", "--budget-id", "eng-2026", "--max-budget", "100",
-         "--duration", "30d", "--model-max-budget", '{"gpt-4o": 0.01}'],
+        [
+            "--dry-run",
+            "budgets",
+            "create",
+            "--budget-id",
+            "eng-2026",
+            "--max-budget",
+            "100",
+            "--duration",
+            "30d",
+            "--model-max-budget",
+            '{"gpt-4o": 0.01}',
+        ],
         post=post,
     )
     assert json.loads(r.output)["body"] == {
-        "budget_id": "eng-2026", "max_budget": 100.0,
-        "budget_duration": "30d", "model_max_budget": {"gpt-4o": 0.01},
+        "budget_id": "eng-2026",
+        "max_budget": 100.0,
+        "budget_duration": "30d",
+        "model_max_budget": {"gpt-4o": 0.01},
     }
     assert "POST /budget/new" in r.output
     post.assert_not_called()
@@ -519,8 +775,13 @@ def test_budgets_create_with_no_cap_fails_before_the_proxy():
 
 def test_budgets_create_posts_and_reports_the_id():
     post = mock.Mock(return_value={"budget_id": "eng-2026"})
-    r = run(["budgets", "create", "--budget-id", "eng-2026", "--max-budget", "100", "--soft-budget", "90"], post=post)
-    post.assert_called_once_with(mock.ANY, "/budget/new", {"budget_id": "eng-2026", "max_budget": 100.0, "soft_budget": 90.0})
+    r = run(
+        ["budgets", "create", "--budget-id", "eng-2026", "--max-budget", "100", "--soft-budget", "90"],
+        post=post,
+    )
+    post.assert_called_once_with(
+        mock.ANY, "/budget/new", {"budget_id": "eng-2026", "max_budget": 100.0, "soft_budget": 90.0}
+    )
     assert "created eng-2026" in r.output
 
 
@@ -561,7 +822,9 @@ def test_budgets_update_omits_unset_fields():
     post = mock.Mock(return_value={"budget_id": "bud-1"})
     state, get = bud_state([budget_row("1")])
     r = run(["budgets", "update", "bud-1", "--max-budget", "200", "--duration", "7d"], get=get, post=post)
-    post.assert_called_once_with(mock.ANY, "/budget/update", {"budget_id": "bud-1", "max_budget": 200.0, "budget_duration": "7d"})
+    post.assert_called_once_with(
+        mock.ANY, "/budget/update", {"budget_id": "bud-1", "max_budget": 200.0, "budget_duration": "7d"}
+    )
     assert r.exit_code == 0
 
 
@@ -622,7 +885,11 @@ def test_workflow_budget_create_attach_reprice_delete():
         assert False, path
         return {}
 
-    r = run(["budgets", "create", "--budget-id", "eng-2026", "--max-budget", "100", "--duration", "30d"], get=get, post=post)
+    r = run(
+        ["budgets", "create", "--budget-id", "eng-2026", "--max-budget", "100", "--duration", "30d"],
+        get=get,
+        post=post,
+    )
     assert "created eng-2026" in r.output
 
     r = run(["--json", "keys", "generate", "--alias", "svc", "--budget-id", "eng-2026"], get=get, post=post)
@@ -638,8 +905,6 @@ def test_workflow_budget_create_attach_reprice_delete():
 
     r = run(["budgets", "delete", "eng-2026", "--yes"], get=get, post=post)
     assert r.exit_code == 0 and state["rows"] == []
-
-
 
 
 # ── customers ─────────────────────────────────────────────────────────────
@@ -723,13 +988,29 @@ def test_customers_info_resolves_an_alias_to_the_user_id():
 def test_customers_create_dry_run_prints_body_sends_nothing():
     post = mock.Mock()
     r = run(
-        ["--dry-run", "customers", "create", "--user-id", "cust-x", "--alias", "acme",
-         "--max-budget", "20", "--budget-id", "eng-2026", "--rpm", "10"],
+        [
+            "--dry-run",
+            "customers",
+            "create",
+            "--user-id",
+            "cust-x",
+            "--alias",
+            "acme",
+            "--max-budget",
+            "20",
+            "--budget-id",
+            "eng-2026",
+            "--rpm",
+            "10",
+        ],
         post=post,
     )
     assert json.loads(r.output)["body"] == {
-        "user_id": "cust-x", "alias": "acme", "max_budget": 20.0,
-        "budget_id": "eng-2026", "rpm_limit": 10,
+        "user_id": "cust-x",
+        "alias": "acme",
+        "max_budget": 20.0,
+        "budget_id": "eng-2026",
+        "rpm_limit": 10,
     }
     assert "POST /customer/new" in r.output
     post.assert_not_called()
@@ -753,7 +1034,9 @@ def test_customers_update_unknown_ref_is_an_error_before_the_proxy():
     post = mock.Mock()
     state, get = cust_state([proxy_customer(1)])
     r = run(["customers", "update", "ghost", "--max-budget", "2"], get=get, post=post)
-    assert r.exit_code != 0 and "no live customer matches 'ghost'" in r.output and "`customers list`" in r.output
+    assert (
+        r.exit_code != 0 and "no live customer matches 'ghost'" in r.output and "`customers list`" in r.output
+    )
     post.assert_not_called()
 
 
@@ -816,7 +1099,11 @@ def test_workflow_budget_capped_customer_blocked_then_deleted():
         state["rows"] = [r_ for r_ in state["rows"] if r_.get("user_id") not in body["user_ids"]]
         return {}
 
-    r = run(["customers", "create", "--user-id", "cust-x", "--alias", "acme", "--budget-id", "eng-2026"], get=get, post=post)
+    r = run(
+        ["customers", "create", "--user-id", "cust-x", "--alias", "acme", "--budget-id", "eng-2026"],
+        get=get,
+        post=post,
+    )
     assert "created cust-x" in r.output
 
     r = run(["--json", "customers", "list", "--budget", "eng-2026"], get=get)
@@ -871,7 +1158,13 @@ def log_proxy(rows):
         if p.startswith("/spend/logs"):
             return rows
         if p == "/key/list":
-            return {"keys": [{"key_alias": "svc", "token": SVC_TOKEN}, {"key_alias": "web", "token": OTHER_TOKEN}], "total_pages": 1}
+            return {
+                "keys": [
+                    {"key_alias": "svc", "token": SVC_TOKEN},
+                    {"key_alias": "web", "token": OTHER_TOKEN},
+                ],
+                "total_pages": 1,
+            }
         return {}
 
     return get
@@ -889,7 +1182,12 @@ def test_logs_list_rows_newest_first_with_named_caller():
 def test_logs_list_names_the_master_key_and_later_gone_keys():
     r = run(
         ["--json", "logs", "list"],
-        get=log_proxy([log_row(1, api_key=MASTER_HASH), log_row(2, api_key="f" * 64, metadata={"user_api_key_alias": "old-svc"})]),
+        get=log_proxy(
+            [
+                log_row(1, api_key=MASTER_HASH),
+                log_row(2, api_key="f" * 64, metadata={"user_api_key_alias": "old-svc"}),
+            ]
+        ),
     )
     callers = {row["caller"] for row in json.loads(r.output)["rows"]}
     assert callers == {"(master key)", "old-svc (gone)"}
@@ -906,7 +1204,13 @@ def test_logs_list_filters_by_alias_user_team_model():
         if p.startswith("/spend/logs"):
             return rows
         if p == "/key/list":
-            return {"keys": [{"key_alias": "svc", "token": SVC_TOKEN}, {"key_alias": "web", "token": OTHER_TOKEN}], "total_pages": 1}
+            return {
+                "keys": [
+                    {"key_alias": "svc", "token": SVC_TOKEN},
+                    {"key_alias": "web", "token": OTHER_TOKEN},
+                ],
+                "total_pages": 1,
+            }
         return {}
 
     d = json.loads(run(["--json", "logs", "list", "--key", "svc"], get=get).output)
@@ -925,7 +1229,13 @@ def test_logs_list_refuses_ambiguous_alias_before_the_proxy():
             saw_logs.append(True)
             return [log_row(1)]
         if p == "/key/list":
-            return {"keys": [{"key_alias": "svc", "token": SVC_TOKEN}, {"key_alias": "svc", "token": OTHER_TOKEN}], "total_pages": 1}
+            return {
+                "keys": [
+                    {"key_alias": "svc", "token": SVC_TOKEN},
+                    {"key_alias": "svc", "token": OTHER_TOKEN},
+                ],
+                "total_pages": 1,
+            }
         return {}
 
     r = run(["--json", "logs", "list", "--key", "svc"], get=get)
@@ -936,13 +1246,24 @@ def test_logs_summary_totals_and_human_output():
     rows = [
         log_row(1, spend=0.5),
         log_row(2, spend=0.5, completion_tokens=0),
-        log_row(3, spend=0.2, model_group="embed", model="embed", startTime="2026-10-11T05:00:00", endTime="2026-10-11T05:00:04"),
+        log_row(
+            3,
+            spend=0.2,
+            model_group="embed",
+            model="embed",
+            startTime="2026-10-11T05:00:00",
+            endTime="2026-10-11T05:00:04",
+        ),
         log_row(4, spend=0.0, cache_hit=True),
     ]
     r = run(["--json", "logs", "summary"], get=log_proxy(rows))
     s = json.loads(r.output)
     assert s["requests"] == 4 and s["spend"] == 1.2 and s["cache_hits"] == 1
-    assert s["latency_ms"]["p50"] == 2000.0 and s["latency_ms"]["p95"] == 4000.0 and s["latency_ms"]["max"] == 4000.0
+    assert (
+        s["latency_ms"]["p50"] == 2000.0
+        and s["latency_ms"]["p95"] == 4000.0
+        and s["latency_ms"]["max"] == 4000.0
+    )
     assert s["models"][0]["model"] == "qwen" and s["models"][0]["latency_ms"]["p50"] == 2000.0
     assert s["models"][1]["model"] == "embed" and s["models"][1]["latency_ms"]["p50"] == 4000.0
 
@@ -970,7 +1291,9 @@ def test_workflow_spend_total_then_logs_drill_down_per_key():
 
 def test_keys_generate_tags_dry_run_sends_metadata_sends_nothing():
     post = mock.Mock()
-    r = run(["--dry-run", "keys", "generate", "--alias", "feat", "--tags", "feat-x, team-a,feat-x"], post=post)
+    r = run(
+        ["--dry-run", "keys", "generate", "--alias", "feat", "--tags", "feat-x, team-a,feat-x"], post=post
+    )
     assert json.loads(r.output)["body"]["metadata"] == {"tags": ["feat-x", "team-a"]}
     post.assert_not_called()
 
@@ -983,9 +1306,14 @@ def test_keys_generate_refuses_a_tag_of_nothing_before_the_proxy():
 
 
 def test_keys_update_tags_merge_over_existing_metadata():
-    keys = {"keys": [{"token": "tok-1", "key_alias": "svc", "metadata": {"team": "eng", "tags": ["old"]}}], "total_pages": 1}
+    keys = {
+        "keys": [{"token": "tok-1", "key_alias": "svc", "metadata": {"team": "eng", "tags": ["old"]}}],
+        "total_pages": 1,
+    }
     post = mock.Mock(return_value={"token": "tok-1"})
-    r = run(["--json", "keys", "update", "svc", "--tags", "feat-x,old"], get=lambda c, p, **k: keys, post=post)
+    r = run(
+        ["--json", "keys", "update", "svc", "--tags", "feat-x,old"], get=lambda c, p, **k: keys, post=post
+    )
     body = post.call_args.args[2]
     assert body["key"] == "tok-1"
     assert body["metadata"] == {"team": "eng", "tags": ["feat-x", "old"]}  # tags replaced, rest kept
@@ -1053,7 +1381,10 @@ def test_workflow_tag_chargeback_generate_then_spend_then_logs_drill_down():
     `keys update --tags` to move later traffic onto the right label."""
     post = mock.Mock(return_value={"token": "sk-new"})
     r = run(["--json", "keys", "generate", "--alias", "feat", "--tags", "feat-x"], post=post)
-    assert post.call_args.args[1:] == ("/key/generate", {"key_alias": "feat", "metadata": {"tags": ["feat-x"]}})
+    assert post.call_args.args[1:] == (
+        "/key/generate",
+        {"key_alias": "feat", "metadata": {"tags": ["feat-x"]}},
+    )
 
     rows = [
         log_row(1, request_tags='["feat-x"]', spend=2.0),
@@ -1064,7 +1395,10 @@ def test_workflow_tag_chargeback_generate_then_spend_then_logs_drill_down():
         if p.startswith("/spend/logs"):
             return rows
         if p == "/key/list":
-            return {"keys": [{"key_alias": "feat", "token": SVC_TOKEN, "metadata": {"tags": ["feat-x"]}}], "total_pages": 1}
+            return {
+                "keys": [{"key_alias": "feat", "token": SVC_TOKEN, "metadata": {"tags": ["feat-x"]}}],
+                "total_pages": 1,
+            }
         return {}
 
     per_tag = json.loads(run(["--json", "spend", "--by", "tag"], get=get).output)["rows"]
@@ -1170,7 +1504,10 @@ def test_usage_report_unknown_hash_is_unknown_not_a_secret():
 
 
 def test_usage_report_entity_sanity_and_limit():
-    r = run(["--json", "usage", "report", "--by", "team", "--days", "7", "--limit", "1"], get=lambda c, p, **k: REPORT_ROWS if p == "/global/spend/report" else {})
+    r = run(
+        ["--json", "usage", "report", "--by", "team", "--days", "7", "--limit", "1"],
+        get=lambda c, p, **k: REPORT_ROWS if p == "/global/spend/report" else {},
+    )
     assert r.exit_code == 0
     out = json.loads(r.output)
     assert len(out["rows"]) == 1
@@ -1254,7 +1591,9 @@ def test_usage_activity_dau_is_the_default_and_posts_the_window():
 
 
 def test_usage_activity_json_carries_window_by_rows_and_metadata():
-    r = run(["--json", "usage", "activity", "--by", "user", "--days", "7"], post=mock.Mock(return_value=DAU_ROWS))
+    r = run(
+        ["--json", "usage", "activity", "--by", "user", "--days", "7"], post=mock.Mock(return_value=DAU_ROWS)
+    )
     out = json.loads(r.output)
     assert r.exit_code == 0
     assert out["by"] == "user" and out["window"]["start_date"]
@@ -1287,10 +1626,27 @@ def test_usage_activity_exception_and_latency_target_the_group_path_and_body():
     post = mock.Mock(
         side_effect=[
             {"data": [{"date": "2026-11-01", "value": {"timeout": 2}}]},
-            {"data": [{"date": "2026-11-01", "value": {"latency_ms_p50": 4.0, "latency_ms_p95": 5.0, "latency_ms_p99": 5.4}}]},
+            {
+                "data": [
+                    {
+                        "date": "2026-11-01",
+                        "value": {"latency_ms_p50": 4.0, "latency_ms_p95": 5.0, "latency_ms_p99": 5.4},
+                    }
+                ]
+            },
         ]
     )
-    args = ["--json", "usage", "activity", "--model", "hosted_vllm/qwen", "--start", "2026-11-01", "--end", "2026-11-02"]
+    args = [
+        "--json",
+        "usage",
+        "activity",
+        "--model",
+        "hosted_vllm/qwen",
+        "--start",
+        "2026-11-01",
+        "--end",
+        "2026-11-02",
+    ]
     r = run([*args, "--by", "exception"], post=post)
     out = json.loads(r.output)
     assert post.call_args_list[0].args[1] == "/global/activity/exceptions/hosted_vllm%2Fqwen"
@@ -1303,7 +1659,12 @@ def test_usage_activity_exception_and_latency_target_the_group_path_and_body():
 
 
 def test_usage_predict_posts_the_fixed_duration_and_forecasts():
-    res = {"spend": 6.5, "predicted_spend": 8.1, "predicted_start_date": "2026-11-17T00:00:00", "predicted_end_date": "2026-11-24"}
+    res = {
+        "spend": 6.5,
+        "predicted_spend": 8.1,
+        "predicted_start_date": "2026-11-17T00:00:00",
+        "predicted_end_date": "2026-11-24",
+    }
     post = mock.Mock(return_value=res)
     r = run(["--json", "usage", "predict", "--days", "7"], post=post)
     out = json.loads(r.output)
@@ -1342,7 +1703,14 @@ def test_workflow_usage_report_and_activity_and_predict_share_one_window():
 
 
 def tag(name="feat-checkout", **kw):
-    return {"tag": name, "description": "feature work", "models": [], "keys": ["svc"], "budget_id": None, **kw}
+    return {
+        "tag": name,
+        "description": "feature work",
+        "models": [],
+        "keys": ["svc"],
+        "budget_id": None,
+        **kw,
+    }
 
 
 def test_tags_list_tolerates_string_items_and_shows_rows():
@@ -1502,12 +1870,23 @@ def test_callbacks_list_shows_the_active_loggers_by_event_type():
 
 
 def test_callbacks_config_masks_every_credential_and_names_the_source():
-    from callback_fixtures import LANGFUSE_PUBLIC, LANGFUSE_SECRET, LAGO_KEY, SLACK_WEBHOOK, callbacks_config_response
+    from callback_fixtures import (
+        LANGFUSE_PUBLIC,
+        LANGFUSE_SECRET,
+        LAGO_KEY,
+        SLACK_WEBHOOK,
+        callbacks_config_response,
+    )
 
     res = callbacks_config_response()
     get = lambda c, p, **k: res if p == "/get/config/callbacks" else {}
     r = run(["callbacks", "config", "--alerts"], get=get)
-    assert r.exit_code == 0 and LANGFUSE_SECRET not in r.output and LAGO_KEY not in r.output and SLACK_WEBHOOK not in r.output
+    assert (
+        r.exit_code == 0
+        and LANGFUSE_SECRET not in r.output
+        and LAGO_KEY not in r.output
+        and SLACK_WEBHOOK not in r.output
+    )
     assert "runtime" in r.output and "otel" in r.output and "addable: datadog, langfuse" in r.output
     out = json.loads(run(["--json", "callbacks", "config", "--alerts"], get=get).output)
     lf = next(row for row in out["callbacks"] if row["name"] == "langfuse")
@@ -1521,7 +1900,14 @@ def test_callbacks_config_masks_every_credential_and_names_the_source():
     assert alert["name"] == "slack" and alert["variables"]["SLACK_WEBHOOK_URL"] == "****"
     assert out["available"] == sorted(["langfuse", "datadog"])
     # the non-admin response is no worse here: its REDACTED passes through untouched
-    out2 = json.loads(run(["--json", "callbacks", "config"], get=lambda c, p, **k: callbacks_config_response(masked=True) if p == "/get/config/callbacks" else {}).output)
+    out2 = json.loads(
+        run(
+            ["--json", "callbacks", "config"],
+            get=lambda c, p, **k: (
+                callbacks_config_response(masked=True) if p == "/get/config/callbacks" else {}
+            ),
+        ).output
+    )
     lf2 = next(row for row in out2["callbacks"] if row["name"] == "langfuse")
     assert lf2["variables"]["LANGFUSE_SECRET_KEY"] == "REDACTED"
 
@@ -1533,7 +1919,16 @@ def test_callbacks_add_dry_run_masks_the_resolved_secret_and_sends_nothing():
     post = mock.Mock()
     with mock.patch.dict(os.environ, {"DD_KEY": "dd-key-value-000123"}):
         r = run(
-            ["--dry-run", "callbacks", "add", "datadog", "--env", "DD_API_KEY=os.environ/DD_KEY", "--env", "DD_SITE=us5.datadoghq.com"],
+            [
+                "--dry-run",
+                "callbacks",
+                "add",
+                "datadog",
+                "--env",
+                "DD_API_KEY=os.environ/DD_KEY",
+                "--env",
+                "DD_SITE=us5.datadoghq.com",
+            ],
             get=lambda c, p, **k: res if p == "/get/config/callbacks" else {},
             post=post,
         )
@@ -1549,9 +1944,16 @@ def test_callbacks_add_posts_config_update_with_only_the_new_name():
 
     res = callbacks_config_response()
     post = mock.Mock(return_value=update_ok())
-    r = run(["--json", "callbacks", "add", "datadog"], get=lambda c, p, **k: res if p == "/get/config/callbacks" else {}, post=post)
+    r = run(
+        ["--json", "callbacks", "add", "datadog"],
+        get=lambda c, p, **k: res if p == "/get/config/callbacks" else {},
+        post=post,
+    )
     post.assert_called_once()
-    assert post.call_args.args[1:] == ("/config/update", {"litellm_settings": {"success_callback": ["datadog"]}})
+    assert post.call_args.args[1:] == (
+        "/config/update",
+        {"litellm_settings": {"success_callback": ["datadog"]}},
+    )
     assert json.loads(r.output) == update_ok()
 
 
@@ -1560,8 +1962,16 @@ def test_callbacks_add_refuses_configured_runtime_and_unknown_before_the_proxy()
 
     res = callbacks_config_response()
     post = mock.Mock()
-    for name, hint in [("langfuse", "already configured"), ("otel", "runtime callback"), ("  ", "name the callback")]:
-        r = run(["callbacks", "add", name], get=lambda c, p, **k: res if p == "/get/config/callbacks" else {}, post=post)
+    for name, hint in [
+        ("langfuse", "already configured"),
+        ("otel", "runtime callback"),
+        ("  ", "name the callback"),
+    ]:
+        r = run(
+            ["callbacks", "add", name],
+            get=lambda c, p, **k: res if p == "/get/config/callbacks" else {},
+            post=post,
+        )
         assert r.exit_code != 0 and hint in r.output
     post.assert_not_called()
 
@@ -1586,7 +1996,11 @@ def test_callbacks_delete_refuses_what_the_endpoint_cannot_reach():
     res = callbacks_config_response()
     post = mock.Mock()
     for name, hint in [("otel", "runtime callback"), ("lago", "/config/callback/delete only removes")]:
-        r = run(["callbacks", "delete", name, "--yes"], get=lambda c, p, **k: res if p == "/get/config/callbacks" else {}, post=post)
+        r = run(
+            ["callbacks", "delete", name, "--yes"],
+            get=lambda c, p, **k: res if p == "/get/config/callbacks" else {},
+            post=post,
+        )
         assert r.exit_code != 0 and hint in r.output
     post.assert_not_called()
 
@@ -1614,7 +2028,9 @@ def test_workflow_callbacks_config_add_and_delete_stay_consistent():
     def post(c, path, body=None, **k):
         if path == "/config/update":
             name = body["litellm_settings"]["success_callback"][0]
-            state["rows"].append({"name": name, "type": "success", "variables": body.get("environment_variables", {})})
+            state["rows"].append(
+                {"name": name, "type": "success", "variables": body.get("environment_variables", {})}
+            )
             return update_ok()
         if path == "/config/callback/delete":
             name = body["callback_name"]
@@ -1693,7 +2109,9 @@ def test_logs_get_pins_the_path_and_the_json_shape():
     assert seen[0] == "/spend/log/req-1"
     assert d["request_id"] == "req-1" and d["caller"] == "svc" and d["status"] == "success"
     assert d["latency_ms"] == 2000.0 and d["spend"] == 0.0005
-    assert d["request"]["headers"]["Authorization"] == "****" and d["request"]["headers"]["x-api-key"] == "****"
+    assert (
+        d["request"]["headers"]["Authorization"] == "****" and d["request"]["headers"]["x-api-key"] == "****"
+    )
     assert d["response"]["choices"][0]["message"]["content"] == "one two three"
     assert "sk-live" not in json.dumps(d) and "real-secret" not in json.dumps(d)
 
@@ -1727,12 +2145,17 @@ def test_logs_get_no_payload_drops_the_columns():
 
 
 def test_logs_get_missing_request_is_a_clear_error_not_a_trace():
-    r = run(["logs", "get", "req-404"], get=lambda c, p, **k: (_ for _ in ()).throw(cli_mod.be.ApiError(404, "Not Found", "http://p" + p)))
+    r = run(
+        ["logs", "get", "req-404"],
+        get=lambda c, p, **k: (_ for _ in ()).throw(cli_mod.be.ApiError(404, "Not Found", "http://p" + p)),
+    )
     assert r.exit_code != 0 and "no request" in r.output and "asynchronously" in r.output
 
 
 def test_logs_get_empty_envelope_and_absent_payloads():
-    r = run(["--json", "logs", "get", "req-1"], get=trace_proxy({"request_id": "req-1", "model_group": "qwen"}))
+    r = run(
+        ["--json", "logs", "get", "req-1"], get=trace_proxy({"request_id": "req-1", "model_group": "qwen"})
+    )
     d = json.loads(r.output)
     assert d["request_id"] == "req-1" and d["request"] is None and d["response"] is None
 
@@ -1751,7 +2174,11 @@ def test_workflow_logs_list_row_then_get_the_trace():
         return log_proxy(rows)(c, p, **k)
 
     d = json.loads(run(["--json", "logs", "list"], get=get).output)
-    assert d["rows"][0]["request_id"] == "req-1" and "request" not in d["rows"][0] and SVC_TOKEN not in json.dumps(d)
+    assert (
+        d["rows"][0]["request_id"] == "req-1"
+        and "request" not in d["rows"][0]
+        and SVC_TOKEN not in json.dumps(d)
+    )
 
     r = run(["--json", "logs", "get", d["rows"][0]["request_id"]], get=get)
     d2 = json.loads(r.output)
@@ -1823,7 +2250,12 @@ def test_audit_list_filters_map_to_the_endpoint_params():
     import re
 
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.pop("start_date"))
-    assert p == {"page": 1, "page_size": 25, "action": "update", "table_name": "LiteLLM_VerificationTokenTable"}
+    assert p == {
+        "page": 1,
+        "page_size": 25,
+        "action": "update",
+        "table_name": "LiteLLM_VerificationTokenTable",
+    }
 
 
 def test_audit_list_unknown_table_refused_before_the_proxy():
@@ -1873,7 +2305,9 @@ def test_audit_nothing_logged_says_so_instead_of_a_stack():
 def test_audit_proxy_error_is_named_not_traced():
     from cli_anything.litellm.core.backend import ApiError
 
-    r = run(["audit", "list"], get=mock.Mock(side_effect=ApiError(401, "invalid api key", "http://p/audit/logs")))
+    r = run(
+        ["audit", "list"], get=mock.Mock(side_effect=ApiError(401, "invalid api key", "http://p/audit/logs"))
+    )
     assert r.exit_code != 0 and "401" in r.output and "invalid api key" in r.output
 
 

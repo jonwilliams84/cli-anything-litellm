@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.19.0] — 2026-12-16
+
+DB-only deployments were one-way before this release: the shell could `models
+add` one, pause it (`models block` / `models unblock`) and `models delete` it —
+but nothing could *fix* one. A replica pointed at a dead backend, running the
+wrong provider string or carrying the wrong context limit could only be
+repainted the hard way: `models delete` + `models add`, which mints a fresh
+deployment id, drops the block state and loses the row's history — while every
+other replica of the group keeps serving, the router may have already been
+steering traffic to the broken one. The proxy has had the endpoint for this the
+whole time — `POST /model/update`, the Admin UI's deployment-edit form. Now:
+
+- **`models update <deployment-id>`** — change one DB deployment in place:
+  `--model` (provider string), `--api-base`, `--api-key` (as
+  `os.environ/NAME`), `--mode` and `--max-input-tokens` — the same edit axes
+  as `models add`. No `--yes` gate: the change is non-destructive and the
+  command says exactly what changed (`updated node-2 (qwen): changed
+  api_base`).
+- **The body carries the edits only.** `/model/update` merges the request over
+  the stored row — the params and info keys you send change, everything else
+  stays. So the CLI sends only what differs (split between `litellm_params`
+  and `model_info` like the endpoint reads it), and the masked values the live
+  API never returns (`api_key`, `extra_body`'s tokens — the same masking
+  `drift` documents) are never clobbered by a re-send of stale data. The same
+  discipline lets `--dry-run` show exactly the request the proxy will get.
+- **Every refusal, before the proxy is touched:** a model group name (refused
+  with its deployment ids — DB-deployment operations are per-id on purpose, as
+  with block), a config.yaml deployment (`the proxy edits only DB deployments
+  (change the config and redeploy instead)`), an unknown id (pointed at
+  `models list --deployments`), an empty flag value (`--api-base=`), and a
+  call that would change nothing (`nothing to update`).
+- Tests: 8 unit tests (`tests/test_core.py` for `models.update_request`:
+  edits-only body, info edits in `model_info`, one change each, rest-of-row
+  never re-sent, no-change → None, empty-value refusal) and 9 e2e/workflow
+  tests (`tests/test_full_e2e.py`: pinned dry-run body, posted call, `--json`,
+  all five refusals, and the repair workflow — a dead backend re-pointed with
+  the same id visible in `models list --deployments`, no delete fired).
+- Docs: README (Manage bullet + example), TEST.md (new coverage section),
+  SKILL.md both copies (command-map row, DB-only-models trap).
+
+No existing command changed behaviour beyond `models block`'s config-owned
+refusal message, which is now verb-agnostic ("the proxy edits only DB
+deployments") because update shares the resolver.
+
 ## [0.18.0] — 2026-12-07
 
 `drift`, `fleet diff` and `lint` tell you that something changed. Nothing
