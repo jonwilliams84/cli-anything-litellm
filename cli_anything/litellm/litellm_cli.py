@@ -33,6 +33,7 @@ from cli_anything.litellm.core import logs as logs_mod
 from cli_anything.litellm.core import mcp as mcp_mod
 from cli_anything.litellm.core import models as models_mod
 from cli_anything.litellm.core import tags as tags_mod
+from cli_anything.litellm.core import router as router_mod
 from cli_anything.litellm.core import teams as teams_mod
 from cli_anything.litellm.core import users as users_mod
 from cli_anything.litellm.core import usage as usage_mod
@@ -626,7 +627,52 @@ def models_update(ctx, deployment_id, model, api_base, api_key, mode, max_input_
 
 @cli.group("router")
 def router_grp():
-    """Live router settings."""
+    """Live router settings.
+
+    `router set` changes how the load balancer picks a deployment (POST
+    /router/settings); `router show` reads what the live router holds.
+    """
+
+
+@router_grp.command("set")
+@click.argument("strategy")
+@click.pass_context
+def router_set(ctx, strategy):
+    """Change how the load balancer picks a deployment (POST /router/settings).
+
+    STRATEGY is one of simple-shuffle (default — pick among healthy
+    deployments, weighted by rpm / max_parallel_requests when set),
+    usage-based-routing-v2 (lowest spend/remaining-rpm this minute),
+    usage-based-routing, least-busy, latency-based-routing,
+    cost-based-routing, tag-based-routing. An unknown name is refused before
+    the proxy; so is one config.yaml owns (`router_settings.routing_strategy`
+    in the config — a DB value behind it is ignored and never applied, as with
+    the fallback lists), and one already live (`nothing to change`).
+    """
+    c = _conn(ctx)
+    try:
+        body = router_mod.set_body(strategy)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    settings = _call(_router_settings, c) or {}
+    s = body[router_mod.FIELD]
+    src = (settings.get("source") or {}).get(router_mod.FIELD)
+    if router_mod.config_owned(settings.get("source")):
+        raise click.ClickException(
+            f"router_settings.{router_mod.FIELD} is set in config.yaml, which owns it: a value stored "
+            "in the database is ignored and never applied. Change the config and redeploy (then `drift`)."
+        )
+    cur = router_mod.current(settings)
+    if cur == s:
+        raise click.ClickException(f"nothing to change: {router_mod.FIELD} is already {s!r}")
+    if _dry(ctx, "POST", "/router/settings", body):
+        return
+    _call(be.post, c, "/router/settings", body)
+    _emit(
+        ctx,
+        {router_mod.FIELD: s, "was": cur, "source": src},
+        lambda o: click.echo(f"  routing strategy: {o['was'] or '(default)'} → {o[router_mod.FIELD]}"),
+    )
 
 
 @router_grp.command("show")

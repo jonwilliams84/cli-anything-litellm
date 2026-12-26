@@ -1555,3 +1555,65 @@ def test_detail_carries_diff_and_redacted_metadata():
 def test_detail_metadata_unparsable_stays_scrubbed_text():
     d = a.detail(audit_row(request_metadata="{" + " sk-abcdefghij123456"))
     assert d["request_metadata"].startswith("{") and "sk-abcdefghij" not in d["request_metadata"]
+
+
+# ── router strategy (router set) — core/router.py ─────────────────────────
+
+from cli_anything.litellm.core import router as rt
+
+
+def settings(cur=None, src=None):
+    """A GET /router/settings body with just the routing_strategy field."""
+    out = {"current_values": {}, "source": {}}
+    if cur is not None:
+        out["current_values"][rt.FIELD] = cur
+    if src is not None:
+        out["source"][rt.FIELD] = src
+    return out
+
+
+def test_strategies_catalogue_names_the_default_and_all_of_the_enum():
+    assert rt.DEFAULT == "simple-shuffle"
+    assert set(rt.STRATEGIES) == {
+        "simple-shuffle",
+        "least-busy",
+        "usage-based-routing",
+        "usage-based-routing-v2",
+        "latency-based-routing",
+        "cost-based-routing",
+        "tag-based-routing",
+    }
+    assert all(isinstance(v, str) and v for v in rt.STRATEGIES.values())  # each with a what-it-does
+
+
+def test_set_body_is_the_strategy_alone():
+    assert rt.set_body("usage-based-routing-v2") == {"routing_strategy": "usage-based-routing-v2"}
+
+
+def test_validate_strips_whitespace_and_passes_every_listed_name():
+    assert rt.validate(" least-busy ") == "least-busy"
+    for name in rt.STRATEGIES:
+        assert rt.validate(name) == name
+
+
+def test_validate_refuses_unknown_empty_and_none_with_the_catalogue():
+    for bad in ("random", "", None, "  "):
+        with pytest.raises(ValueError, match="known routing strategy|LiteLLM strategies") as e:
+            rt.validate(bad)
+        assert "usage-based-routing-v2" in str(e.value)  # every name shown
+    with pytest.raises(ValueError, match='unknown routing strategy'):
+        rt.set_body("random")
+
+
+def test_config_owned_reads_only_the_fields_own_source_entry():
+    assert rt.config_owned(settings(src="config")["source"]) is True
+    assert rt.config_owned(settings(src="db")["source"]) is False
+    assert rt.config_owned(settings(src="default")["source"]) is False
+    assert rt.config_owned(settings()["source"]) is False
+    assert rt.config_owned(None) is False
+
+
+def test_current_reads_the_envelope_and_reports_none_when_absent():
+    assert rt.current(settings(cur="simple-shuffle")) == "simple-shuffle"
+    assert rt.current(settings()) is None
+    assert rt.current(None) is None
