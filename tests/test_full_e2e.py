@@ -2327,3 +2327,85 @@ def test_workflow_drill_from_list_to_object_history():
     d = json.loads(r2.output)
     assert d["latest"]["diff"]["after"]["max_budget"] == 11
     assert "sk-abcdefghij" not in r2.output
+
+
+# ── router set ────────────────────────────────────────────────────────────
+
+
+def settings(strategy=None, src=None):
+    """A GET /router/settings body carrying just the routing_strategy field."""
+    return {
+        "current_values": ({"routing_strategy": strategy} if strategy else {}),
+        "source": ({"routing_strategy": src} if src else {}),
+    }
+
+
+def test_router_set_dry_run_prints_the_exact_body_and_sends_nothing():
+    get = mock.Mock(return_value=settings("simple-shuffle", "default"))
+    post = mock.Mock()
+    r = run(["--dry-run", "router", "set", "usage-based-routing-v2"], get=get, post=post)
+    assert json.loads(r.output)["body"] == {"routing_strategy": "usage-based-routing-v2"}
+    assert json.loads(r.output)["would"] == "POST /router/settings"
+    post.assert_not_called()
+
+
+def test_router_set_posts_and_reports_the_move():
+    get = mock.Mock(return_value=settings("simple-shuffle", "default"))
+    post = mock.Mock(return_value=settings("least-busy", "db"))
+    r = run(["router", "set", "least-busy"], get=get, post=post)
+    post.assert_called_once()
+    assert post.call_args.args[1] == "/router/settings"
+    assert post.call_args.args[2] == {"routing_strategy": "least-busy"}
+    assert "simple-shuffle → least-busy" in r.output
+
+
+def test_router_set_json_carries_old_and_new():
+    get = mock.Mock(return_value=settings("simple-shuffle"))
+    post = mock.Mock(return_value=settings("cost-based-routing", "db"))
+    r = run(["--json", "router", "set", "cost-based-routing"], get=get, post=post)
+    data = json.loads(r.output)
+    assert data == {"routing_strategy": "cost-based-routing", "was": "simple-shuffle", "source": None}
+
+
+def test_router_set_refuses_an_unknown_name_before_the_proxy():
+    get = mock.Mock()
+    post = mock.Mock()
+    r = run(["router", "set", "random"], get=get, post=post)
+    assert r.exit_code != 0 and "unknown routing strategy 'random'" in r.output
+    assert "latency-based-routing" in r.output  # every valid name is listed
+    get.assert_not_called()
+    post.assert_not_called()
+
+
+def test_router_set_refuses_a_config_owned_strategy():
+    get = mock.Mock(return_value=settings("simple-shuffle", "config"))
+    post = mock.Mock()
+    r = run(["router", "set", "least-busy"], get=get, post=post)
+    assert r.exit_code != 0
+    assert "router_settings.routing_strategy is set in config.yaml" in r.output
+    assert "Change the config and redeploy" in r.output
+    post.assert_not_called()
+
+
+def test_router_set_refuses_a_no_change_when_already_set():
+    get = mock.Mock(return_value=settings("least-busy", "db"))
+    post = mock.Mock()
+    r = run(["router", "set", "least-busy"], get=get, post=post)
+    assert r.exit_code != 0 and "nothing to change" in r.output
+    post.assert_not_called()
+
+
+def test_router_set_then_show_workflow():
+    """The set's own output and a follow-up `router show` agree on the new strategy."""
+    state = {"strategy": "simple-shuffle"}
+
+    def get(c, p, **k):
+        return settings(state["strategy"], "db") if p == "/router/settings" else {}
+
+    post = mock.Mock(side_effect=lambda c, p, body=None: state.update(strategy=body["routing_strategy"]))
+
+    r = run(["--json", "router", "set", "latency-based-routing"], get=get, post=post)
+    assert json.loads(r.output)["routing_strategy"] == "latency-based-routing"
+
+    r = run(["--json", "router", "show"], get=get, post=post)
+    assert json.loads(r.output) == {"routing_strategy": "latency-based-routing"}

@@ -82,6 +82,7 @@ cli-anything-litellm config test                  # reachability + auth + versio
 | What models/replicas does it serve? | `models list` (`--deployments` for one row per replica; `SRC=db` = added via UI/API) |
 | Are replicas of one group interchangeable? | `models consistency` |
 | What is the router actually doing? | `router show` (`--all` for every field) |
+| Change how the load balancer picks a deployment | `router set <strategy>` — POST /router/settings, the Admin UI's Router Settings form. simple-shuffle (default, weighted by rpm / max_parallel_requests when set), least-busy, usage-based-routing(-v2) (v2 = lowest spend / remaining RPM this minute), latency-based-routing, cost-based-routing, tag-based-routing; refused when config.yaml owns `router_settings.routing_strategy` (and `nothing to change` when it already is that) |
 | Which guardrails are loaded, for whom? | `guardrails list` (config.yaml — what `drift` compares), `guardrails list --all` (+ DB guardrails, `SRC=config|db`, ids), `guardrails info <id|name>` (secrets masked) |
 | Does a guardrail do what I think? | `guardrails test <name> --text '...'` (or stdin) — passed / modified (prints the rewrite) / blocked (exit 3). A real request: logged, may cost on a paid guardrail service |
 | Are guardrails firing too much? | `guardrails usage [--days 7 | --start --end]` (exit 2 if one is `critical`, >15% blocked), `guardrails usage <name>` (daily series), `guardrails logs <name> [--action blocked] [--snippets]` |
@@ -340,6 +341,13 @@ pin a row over a config-owned cache — see traps).
   by rewriting the DB list (Admin UI router settings or `POST
   /config/update`), or in config.yaml if the config owns it. `fallbacks set`
   is unaffected: the name goes in the body.
+- **`router set` is refused for a config-owned strategy.** The same ownership
+  rule as the fallback lists: when config.yaml sets
+  `router_settings.routing_strategy`, the DB value is ignored and never
+  applied, so the CLI refuses (POST /router/settings is not sent) and points
+  at the config + redeploy. When the config does not set it, the write lands
+  in the DB row, applies on the answering worker immediately and survives
+  restarts.
 - **`fallbacks test` costs one request.** It sends a chat completion with
   `mock_testing_fallbacks` (or the context-window / content-policy variant),
   so the primary is failed without touching it and a fallback answers. The

@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.20.0] — 2026-12-26
+
+Routers could be read but not steered: `router show` tells you what the load
+balancer holds, every failure class has a verb for its fallback lists — but the
+one knob most operators actually tune, *how* a deployment is picked, had no
+write. The proxy has the endpoint (`POST /router/settings`, the Admin UI's
+Router Settings form) and `GET /router/settings` (already read by
+`router show`, `fallbacks list` and `drift`) volunteers the ownership
+information an idempotent write needs. Now:
+
+- **`router set <strategy>`** — change the routing strategy in the proxy's DB
+  row, applied on the answering worker immediately and surviving restarts:
+  `simple-shuffle` (default — weighted by `rpm` / `max_parallel_requests`
+  where set), `least-busy`, `usage-based-routing-v2` (lowest spend per
+  remaining RPM this minute), `usage-based-routing`, `latency-based-routing`,
+  `cost-based-routing`, `tag-based-routing`.
+- **Refused before the proxy, each client-side:** an unknown strategy (with all
+  seven names in the message — no roundtrip spent on a name the proxy would
+  reject), a strategy config.yaml owns (`router_settings.routing_strategy`:
+  the same ownership rule as the fallback lists — a DB value behind the config
+  is ignored and never applied, so edit the config and redeploy instead), and
+  a set of something already live (`nothing to change`). Non-destructive —
+  no `--yes`; `--dry-run` prints the exact `POST /router/settings` body.
+- Tests: 6 unit tests (`tests/test_core.py` for `core/router.py`: the
+  seven-name catalogue, the one-field body, whitespace-tolerant validation,
+  config-ownership on the field's own `source` entry, `current` envelope
+  handling) and 7 e2e/workflow tests (`tests/test_full_e2e.py`: pinned dry-run
+  body, posted call with the `simple-shuffle → least-busy` summary, `--json`,
+  the three refusals — unknown calling neither GET nor POST — and the
+  set-then-`router show` workflow).
+- Docs: README (Routing-resilience bullet + examples), TEST.md (new coverage
+  section), SKILL.md both copies (command-map row, config-owner trap),
+  CHANGELOG.
+
+No existing command changed behaviour; `router set` reuses the
+`GET /router/settings` read `router show` and `fallbacks` already run.
+
 ## [0.19.0] — 2026-12-16
 
 DB-only deployments were one-way before this release: the shell could `models
